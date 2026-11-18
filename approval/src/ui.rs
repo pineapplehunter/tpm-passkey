@@ -142,10 +142,10 @@ fn dialog(shared: &Shared, token: u64, context: &ApprovalContext, deadline: Inst
     keys.connect_key_pressed(move |_, key, _, _| {
         if key == gdk::Key::Escape {
             key_shared.decide(token, false);
-            if let Some(dialog) = weak_dialog.upgrade() {
-                if key_presented.replace(false) {
-                    dialog.force_close();
-                }
+            if let Some(dialog) = weak_dialog.upgrade()
+                && key_presented.replace(false)
+            {
+                dialog.force_close();
             }
             return glib::Propagation::Stop;
         }
@@ -164,10 +164,10 @@ fn dialog(shared: &Shared, token: u64, context: &ApprovalContext, deadline: Inst
         deadline.saturating_duration_since(Instant::now()),
         move || {
             timeout_shared.decide(token, false);
-            if let Some(dialog) = weak_dialog.upgrade() {
-                if timeout_presented.replace(false) {
-                    dialog.force_close();
-                }
+            if let Some(dialog) = weak_dialog.upgrade()
+                && timeout_presented.replace(false)
+            {
+                dialog.force_close();
             }
         },
     );
@@ -184,10 +184,9 @@ pub fn run(_app: &adw::Application, shared: Shared, events: async_channel::Recei
             if current
                 .as_ref()
                 .is_some_and(|(token, _)| !shared.active(*token))
+                && let Some((_, dialog)) = current.take()
             {
-                if let Some((_, dialog)) = current.take() {
-                    dismiss(&dialog);
-                }
+                dismiss(&dialog);
             }
             match event {
                 Event::Show {
@@ -211,10 +210,10 @@ pub fn run(_app: &adw::Application, shared: Shared, events: async_channel::Recei
                     current = Some((token, dialog));
                 }
                 Event::Dismiss(token) => {
-                    if current.as_ref().is_some_and(|(active, _)| *active == token) {
-                        if let Some((_, dialog)) = current.take() {
-                            dismiss(&dialog);
-                        }
+                    if current.as_ref().is_some_and(|(active, _)| *active == token)
+                        && let Some((_, dialog)) = current.take()
+                    {
+                        dismiss(&dialog);
                     }
                 }
             }
@@ -232,10 +231,10 @@ mod tests {
     use std::time::Duration;
     fn button(widget: &impl IsA<gtk::Widget>, text: &str) -> Option<gtk::Button> {
         let widget = widget.as_ref();
-        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            if button.label().as_deref() == Some(text) {
-                return Some(button.clone());
-            }
+        if let Some(button) = widget.downcast_ref::<gtk::Button>()
+            && button.label().as_deref() == Some(text)
+        {
+            return Some(button.clone());
         }
         let mut child = widget.first_child();
         while let Some(widget) = child {

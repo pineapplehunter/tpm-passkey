@@ -155,9 +155,11 @@ fn management_does_not_consume_permissions_but_expiry_discards_continuation() {
 
 #[test]
 fn exclusion_precedes_resident_capacity_check() {
-    let mut auth = Authenticator::default();
-    auth.approval = Box::new(Outcome(approval::ApprovalOutcome::Approved));
-    auth.credentials = vec![credential(); MAX_RESIDENT_CREDENTIALS];
+    let mut auth = Authenticator {
+        approval: Box::new(Outcome(approval::ApprovalOutcome::Approved)),
+        credentials: vec![credential(); MAX_RESIDENT_CREDENTIALS],
+        ..Default::default()
+    };
     let mut request = make_request();
     request
         .as_map_mut()

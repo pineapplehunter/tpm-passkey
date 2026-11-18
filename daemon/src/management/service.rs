@@ -147,16 +147,27 @@ fn credential_info(store_dir: &Path, local_id: u64) -> Result<Value> {
     }).unwrap())
 }
 
+struct PcrPolicyUpdate<'a> {
+    passphrase: &'a str,
+    new_indices: Option<&'a [u32]>,
+    target: Option<&'a CredentialTarget>,
+    skip_pcr_disabled: bool,
+    default_policy_change: &'a super::DefaultPcrPolicyChange,
+}
+
 fn update_pcr_policies(
     store_dir: &Path,
     tx: Option<&ctap2::TpmCmdSender>,
-    passphrase: &str,
-    new_indices: Option<&[u32]>,
-    target: Option<&CredentialTarget>,
-    skip_pcr_disabled: bool,
-    default_policy_change: &super::DefaultPcrPolicyChange,
+    update: PcrPolicyUpdate<'_>,
     deadline: Instant,
 ) -> Result<Value> {
+    let PcrPolicyUpdate {
+        passphrase,
+        new_indices,
+        target,
+        skip_pcr_disabled,
+        default_policy_change,
+    } = update;
     if let Some(indices) = new_indices.filter(|indices| !indices.is_empty()) {
         tpm::pcr_selection_for_indices(indices).map_err(|_| ManagementError::InvalidPolicy)?;
     }
@@ -226,7 +237,7 @@ fn update_pcr_policies(
         }
         let credential = credential.expect("checked credential");
         let pcr_indices = match new_indices {
-            Some(indices) if indices.is_empty() => None,
+            Some([]) => None,
             Some(indices) => Some(indices.to_vec()),
             None => credential
                 .policy
@@ -335,11 +346,13 @@ fn dispatch_result(
             update_pcr_policies(
                 store_dir,
                 tx,
-                passphrase,
-                pcr_indices.as_deref(),
-                Some(&target),
-                true,
-                default_policy_change,
+                PcrPolicyUpdate {
+                    passphrase,
+                    new_indices: pcr_indices.as_deref(),
+                    target: Some(&target),
+                    skip_pcr_disabled: true,
+                    default_policy_change,
+                },
                 deadline,
             )
         }
@@ -371,11 +384,13 @@ fn dispatch_result(
         ManagementRequest::MigratePcrReference { passphrase } => update_pcr_policies(
             store_dir,
             tx,
-            passphrase,
-            None,
-            None,
-            true,
-            &super::DefaultPcrPolicyChange::Keep,
+            PcrPolicyUpdate {
+                passphrase,
+                new_indices: None,
+                target: None,
+                skip_pcr_disabled: true,
+                default_policy_change: &super::DefaultPcrPolicyChange::Keep,
+            },
             deadline,
         ),
         ManagementRequest::UpdatePcrPolicy {
@@ -386,11 +401,13 @@ fn dispatch_result(
         } => update_pcr_policies(
             store_dir,
             tx,
-            passphrase,
-            Some(pcr_indices),
-            Some(credential_target),
-            false,
-            default_policy_change,
+            PcrPolicyUpdate {
+                passphrase,
+                new_indices: Some(pcr_indices),
+                target: Some(credential_target),
+                skip_pcr_disabled: false,
+                default_policy_change,
+            },
             deadline,
         ),
         ManagementRequest::SetDefaultPcrPolicy { pcr_indices } => {
@@ -421,6 +438,40 @@ fn dispatch_result(
 }
 
 #[cfg(test)]
+fn dispatch(
+    store_dir: &Path,
+    tx: Option<&ctap2::TpmCmdSender>,
+    request: &ManagementRequest,
+) -> ManagementResponse {
+    dispatch_until(
+        store_dir,
+        tx,
+        request,
+        Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+pub(crate) fn dispatch_until(
+    store_dir: &Path,
+    tx: Option<&ctap2::TpmCmdSender>,
+    request: &ManagementRequest,
+    deadline: Instant,
+) -> ManagementResponse {
+    match dispatch_result(store_dir, tx, request, deadline) {
+        Ok(result) => ManagementResponse {
+            ok: true,
+            error: None,
+            result: Some(result),
+        },
+        Err(error) => ManagementResponse {
+            ok: false,
+            error: Some(ManagementError::from_report(&error).to_string()),
+            result: None,
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use p256::elliptic_curve::sec1::ToSec1Point;
@@ -429,7 +480,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<(ctap2::TpmCommand, mpsc::Sender<ctap2::TpmCmdResult>)>();
         std::thread::spawn(move || {
             while let Ok((command, reply)) = rx.recv() {
-                let _ = reply.send(result.clone());
+                let _ = reply.send(result);
                 drop(command);
             }
         });
@@ -951,39 +1002,5 @@ mod tests {
         assert!(dispatch(&dir, None, &ManagementRequest::DisableDefaultPcrPolicy).ok);
         assert_eq!(store::load_default_pcr_policy(&dir).unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-fn dispatch(
-    store_dir: &Path,
-    tx: Option<&ctap2::TpmCmdSender>,
-    request: &ManagementRequest,
-) -> ManagementResponse {
-    dispatch_until(
-        store_dir,
-        tx,
-        request,
-        Instant::now() + std::time::Duration::from_secs(30),
-    )
-}
-
-pub(crate) fn dispatch_until(
-    store_dir: &Path,
-    tx: Option<&ctap2::TpmCmdSender>,
-    request: &ManagementRequest,
-    deadline: Instant,
-) -> ManagementResponse {
-    match dispatch_result(store_dir, tx, request, deadline) {
-        Ok(result) => ManagementResponse {
-            ok: true,
-            error: None,
-            result: Some(result),
-        },
-        Err(error) => ManagementResponse {
-            ok: false,
-            error: Some(ManagementError::from_report(&error).to_string()),
-            result: None,
-        },
     }
 }

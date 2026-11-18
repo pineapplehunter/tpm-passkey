@@ -573,10 +573,11 @@ fn agent_wait_cancel_and_deadline_share_one_budget_and_cancel_exact_request() {
         entered(&agent).await;
         cancel.store(true, Ordering::SeqCst);
         assert_eq!(task.await.unwrap(), ApprovalOutcome::Cancelled);
-        let requests = agent.requests.lock().unwrap();
-        assert_ne!(requests[0].0, requests[1].0);
-        assert_eq!(agent.cancelled.lock().unwrap()[1], requests[1].0);
-        drop(requests);
+        {
+            let requests = agent.requests.lock().unwrap();
+            assert_ne!(requests[0].0, requests[1].0);
+            assert_eq!(agent.cancelled.lock().unwrap()[1], requests[1].0);
+        }
         agent.entered.store(false, Ordering::SeqCst);
         let pending = approval.clone();
         let task = tokio::task::spawn_blocking(move || {
