@@ -3,6 +3,7 @@
   rustPlatform,
   pkg-config,
   tpm2-tss,
+  sqlite,
   gtk4,
   libadwaita,
   wrapGAppsHook4,
@@ -56,7 +57,10 @@ rustPlatform.buildRustPackage {
   ++ lib.optionals (component == "daemon") [ rustPlatform.bindgenHook ]
   ++ lib.optionals (component == "gtk") [ wrapGAppsHook4 ];
   buildInputs =
-    lib.optionals (component == "daemon") [ tpm2-tss ]
+    lib.optionals (component == "daemon") [
+      tpm2-tss
+      sqlite
+    ]
     ++ lib.optionals (component == "gtk") [
       gtk4
       libadwaita
