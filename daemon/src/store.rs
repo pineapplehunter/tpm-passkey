@@ -318,10 +318,6 @@ pub fn update_ctap2_policy_in_dir(
     ))
 }
 
-pub fn delete_ctap2_credential_from_dir(dir: impl AsRef<Path>, credential_id: &[u8]) -> Result<()> {
-    block_on_store(delete_ctap2_credential_async(dir.as_ref(), credential_id))
-}
-
 pub fn load_client_pin_state_from_dir(
     dir: impl AsRef<Path>,
 ) -> Result<Option<StoredClientPinState>> {
@@ -754,8 +750,54 @@ fn authenticated_credential(
     Ok(stored)
 }
 
-/// Compare the authorized snapshot to the authenticated row before changing its MAC.
-/// SQLite refuses the write if another writer invalidates this read snapshot.
+/// Authenticate just the target in the transaction that will modify it.
+async fn management_target(
+    dir: &Path,
+    expected: &StoredCtap2Credential,
+) -> Result<(
+    sqlx::Transaction<'static, sqlx::Sqlite>,
+    [u8; 32],
+    StoredCtap2Credential,
+)> {
+    let pool = open_existing_database(dir)
+        .await?
+        .ok_or(ManagementError::Integrity)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
+    let row = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
+        .push(" WHERE m.credential_id = ")
+        .push_bind(&expected.id)
+        .build()
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut current = authenticated_credential(row, &key)?;
+    // The CTAP cache omits the persistence MAC.
+    current.integrity_mac = None;
+    if !current.discoverable || &current != expected {
+        return Err(ManagementError::Integrity.into());
+    }
+    Ok((tx, key, current))
+}
+
+pub(crate) fn delete_ctap2_credential_from_dir(
+    dir: &Path,
+    expected: &StoredCtap2Credential,
+) -> Result<()> {
+    block_on_store(async {
+        let (mut tx, _, current) = management_target(dir, expected).await?;
+        let result = sqlx::query!(
+            "DELETE FROM credential_metadata WHERE credential_id = ?1",
+            current.id
+        )
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(ManagementError::Integrity.into());
+        }
+        Ok(tx.commit().await?)
+    })
+}
+
 pub(crate) fn update_user_names(
     dir: &Path,
     expected: &StoredCtap2Credential,
@@ -763,21 +805,7 @@ pub(crate) fn update_user_names(
     display: Option<&str>,
 ) -> Result<()> {
     block_on_store(async {
-        let pool = open_database(dir).await?;
-        let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
-        let mut tx = pool.begin().await?;
-        let row = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
-            .push(" WHERE m.credential_id = ")
-            .push_bind(&expected.id)
-            .build()
-            .fetch_one(&mut *tx)
-            .await?;
-        let mut current = authenticated_credential(row, &key)?;
-        // The CTAP cache omits the persistence MAC.
-        current.integrity_mac = None;
-        if !current.discoverable || &current != expected {
-            return Err(ManagementError::Integrity.into());
-        }
+        let (mut tx, key, mut current) = management_target(dir, expected).await?;
         current.user_name = name.map(str::to_owned);
         current.user_display_name = display.map(str::to_owned);
         let mac = compute_credential_mac(&key, &current)?;
@@ -1118,24 +1146,6 @@ async fn update_ctap2_policy_async(
     let used_count = u64::try_from(usage.used_count).wrap_err("invalid migration use count")?;
     tx.commit().await?;
     Ok((last_used, used_count))
-}
-
-async fn delete_ctap2_credential_async(dir: &Path, credential_id: &[u8]) -> Result<()> {
-    let pool = open_database(dir).await?;
-    let result = sqlx::query!(
-        "DELETE FROM credential_metadata WHERE credential_id = ?1",
-        credential_id,
-    )
-    .execute(&pool)
-    .await
-    .wrap_err("deleting CTAP2 credential")?;
-    if result.rows_affected() != 1 {
-        return Err(eyre!(
-            "deleted {} rows for credential ID; expected 1",
-            result.rows_affected()
-        ));
-    }
-    Ok(())
 }
 
 async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPinState>> {
@@ -1992,7 +2002,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_with_authority_round_trips_and_survives_rename() {
+    fn credential_with_authority_round_trips_through_rename_and_delete() {
         let dir = test_store_dir("ctap2-round-trip");
         let credentials = vec![StoredCtap2Credential {
             id: vec![1, 2, 3, 4],
@@ -2016,7 +2026,12 @@ mod tests {
                 authority_signature: None,
                 policy_version: 1,
             }),
-            sealed: None,
+            sealed: Some(tpm::SealedCredRandom {
+                version: 1,
+                signing_key_name: vec![31],
+                private: vec![32],
+                public: vec![33],
+            }),
             migration_authority: Some(StoredMigrationAuthority {
                 label: Some("backup".to_owned()),
                 last_used: None,
@@ -2071,6 +2086,15 @@ mod tests {
         saved_meta.user_display_name = Some("New display".into());
         assert_eq!(renamed, saved_meta);
         assert_eq!(slot_ids(), ids);
+        delete_ctap2_credential_from_dir(&dir, &renamed).unwrap();
+        block_on_store(async {
+            let pool = open_existing_database(&dir).await?.unwrap();
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM credential_metadata) + (SELECT COUNT(*) FROM credential_keyslots) + (SELECT COUNT(*) FROM credential_tokens) + (SELECT COUNT(*) FROM credential_hmac_secret)",
+            ).fetch_one(&pool).await?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        }).unwrap();
         fs::remove_dir_all(&dir).expect("remove test store");
     }
 

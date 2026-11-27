@@ -1428,15 +1428,11 @@ impl Authenticator {
             .position(|credential| credential.discoverable && credential.id == id)
             .ok_or(ErrorStatus::NoCredentials)?;
         if self.nv.is_some() {
-            self.update_nv(|c| {
-                c.credentials.remove(index);
-                Ok(())
-            })?;
+            self.update_nv(|c| c.delete_credential(id))?;
         } else {
-            store::delete_ctap2_credential_from_dir(&self.store_dir, id).map_err(|error| {
-                log::warn!("failed to delete credential from store: {error:?}");
-                ErrorStatus::OperationDenied
-            })?;
+            let expected = store::StoredCtap2Credential::from(&self.credentials[index]);
+            store::delete_ctap2_credential_from_dir(&self.store_dir, &expected)
+                .map_err(Self::credential_write_error)?;
         }
         self.credentials.remove(index);
         self.management = None;

@@ -2336,6 +2336,47 @@ fn registration_checks_the_current_slot_and_never_adopts_an_existing_id() {
 }
 
 #[test]
+fn deletion_rejects_a_changed_target_and_does_not_create_a_missing_store() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    let expected = store::StoredCtap2Credential::from(&auth.credentials[0]);
+    let params = cbor_map(
+        cbor!({2 => {"type" => "public-key", "id" => bytes(expected.id.clone())}}).unwrap(),
+    );
+
+    // A legitimate concurrent edit commits after the snapshot used for CM.
+    store::update_user_names(&auth.store_dir, &expected, Some("updated"), None).unwrap();
+    let updated = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    assert_eq!(
+        auth.delete_credential(Some(&params)),
+        Err(ErrorStatus::OperationDenied)
+    );
+    assert_eq!(
+        store::StoredCtap2Credential::from(&auth.credentials[0]),
+        expected
+    );
+    assert_eq!(
+        store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap(),
+        updated
+    );
+
+    std::fs::remove_dir_all(&auth.store_dir).unwrap();
+    assert_eq!(
+        auth.delete_credential(Some(&params)),
+        Err(ErrorStatus::OperationDenied)
+    );
+    assert_eq!(
+        store::StoredCtap2Credential::from(&auth.credentials[0]),
+        expected
+    );
+    assert_eq!(auth.reload_credentials(), Ok(0));
+    assert_eq!(
+        auth.delete_credential(Some(&params)),
+        Err(ErrorStatus::NoCredentials)
+    );
+    assert!(!auth.store_dir.try_exists().unwrap());
+}
+
+#[test]
 fn credential_metadata_update_rolls_back_when_storage_fails() {
     let mut authenticator = authenticator_with_credential("example.com", vec![1]);
     let real_store = authenticator.store_dir.clone();
