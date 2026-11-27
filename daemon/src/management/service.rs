@@ -467,6 +467,7 @@ pub(crate) fn dispatch_nv_until(
             tpm,
             is_mutation(request),
             Some(deadline),
+            None,
             |state, tpm, now| {
                 check_deadline(deadline)?;
                 let result =

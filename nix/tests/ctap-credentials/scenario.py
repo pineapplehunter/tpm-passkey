@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 from pathlib import Path
 
 from fido2 import cbor
@@ -153,13 +154,45 @@ def main():
 
     # Only the discoverable credential occupies the same-account replacement slot.
     mixed_rp = "mixed.example.test"
-    earlier, old_resident, resident, later = [
-        register(ctap, mixed_rp, "same-user", rk=rk).auth_data.credential_data
-        for rk in (False, True, True, False)
-    ]
+    def enroll(rk):
+        return register(ctap, mixed_rp, "same-user", rk=rk).auth_data.credential_data
+
+    earlier = enroll(False)
     data = challenge("mixed-assertion")
     def explicit(cred):
         return ctap.get_assertion(mixed_rp, data, allow_list=[{"type": "public-key", "id": cred.credential_id}])
+
+    explicit(earlier).verify(data, earlier.public_key)
+    with sqlite3.connect("/var/lib/tpm-passkey/credentials.sqlite") as db:
+        def rows(ident):
+            return [db.execute(query, (ident,)).fetchall() for query in (
+                "SELECT * FROM credential_metadata WHERE credential_id = ?",
+                "SELECT * FROM credential_hmac_secret WHERE credential_id = ?",
+                "SELECT * FROM credential_keyslots WHERE credential_id = ? ORDER BY keyslot_id",
+                "SELECT t.* FROM credential_tokens t JOIN credential_keyslots USING(keyslot_id) WHERE credential_id = ? ORDER BY token_id",
+            )]
+
+        before = rows(earlier.credential_id)
+        assert len(before[2]) == 2 and len(before[3]) == 1
+        old_resident = enroll(True)
+        assert rows(earlier.credential_id) == before
+        original = rows(old_resident.credential_id)
+        # Force SQLITE_FULL on keyslot allocation, not by consuming disk space.
+        sequence, = db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'credential_keyslots'").fetchone()
+        db.execute("UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'credential_keyslots'")
+        db.commit()
+        try:
+            expect_ctap_error(CtapError.ERR.KEY_STORE_FULL, lambda: enroll(True))
+            assert rows(old_resident.credential_id) == original
+            assert db.execute("SELECT count(*) FROM credential_metadata WHERE rp_id = ?", (mixed_rp,)).fetchone() == (2,)
+            explicit(old_resident).verify(data, old_resident.public_key)
+        finally:
+            db.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'credential_keyslots'", (sequence,))
+            db.commit()
+        resident = enroll(True)
+        assert rows(earlier.credential_id) == before
+        later = enroll(False)
+        assert rows(earlier.credential_id) == before
 
     expect_ctap_error(CtapError.ERR.NO_CREDENTIALS, lambda: explicit(old_resident))
     [discovered] = ctap.get_assertions(mixed_rp, data)

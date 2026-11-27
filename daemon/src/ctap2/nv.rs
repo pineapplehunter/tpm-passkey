@@ -11,6 +11,7 @@ pub(super) struct Binding {
     namespace: NvNamespace,
     pub(super) status: PinStatus,
     stamp: [u8; 32],
+    pub(super) last_local_id: i64,
     uncertain: bool,
 }
 
@@ -28,6 +29,22 @@ pub(super) fn pin_hash(pin: &[u8]) -> PinHash {
 }
 
 impl Binding {
+    fn update<T>(
+        &mut self,
+        tpm: &mut tpm::Tpm,
+        f: impl FnOnce(&mut Contents) -> Result<T>,
+    ) -> Result<T> {
+        let (result, after) =
+            self.namespace
+                .transaction(tpm, true, None, Some(self.status), |c, _, _| {
+                    ensure!(stamp(c)? == self.stamp, "namespace changed before commit");
+                    let result = f(c)?;
+                    Ok((result, stamp(c)?))
+                })?;
+        self.stamp = after;
+        Ok(result)
+    }
+
     pub(super) fn check_pin_attempt(&self) -> std::result::Result<(), ErrorStatus> {
         if !self.status.configured {
             Err(ErrorStatus::PinNotSet)
@@ -51,14 +68,17 @@ impl Authenticator {
         if let Some(pending) = tpm.pending_pin_nv_reset(index, &id)? {
             namespace.finish_pending_reset(&mut tpm, pending)?;
         }
-        let (status, stamp) =
-            namespace.read_with_pin_status(&mut tpm, |status, c| Ok((status, stamp(c)?)))?;
+        let (status, stamp, last_local_id) = namespace
+            .read_with_pin_status(&mut tpm, |status, c| {
+                Ok((status, stamp(c)?, c.last_local_id))
+            })?;
         let store_dir = namespace.directory().to_owned();
         Ok(Self {
             nv: Some(Binding {
                 namespace,
                 status,
                 stamp,
+                last_local_id,
                 uncertain: false,
             }),
             // Never open or create a legacy store/context from this constructor.
@@ -127,14 +147,16 @@ impl Authenticator {
 
     pub(super) fn handle_nv_cbor(&mut self, payload: &[u8], reset_window_open: bool) -> Vec<u8> {
         let response = match self.with_nv(|n, t| {
-            let (status, stamp, creds) = n.namespace.read_with_pin_status(t, |status, c| {
-                Ok((status, stamp(c)?, c.credentials.clone()))
-            })?;
+            let (status, stamp, last_local_id, creds) =
+                n.namespace.read_with_pin_status(t, |status, c| {
+                    Ok((status, stamp(c)?, c.last_local_id, c.credentials.clone()))
+                })?;
             let changed = stamp != n.stamp
                 || status.generation != n.status.generation
                 || status.epoch != n.status.epoch
                 || status.configured != n.status.configured;
             n.stamp = stamp;
+            n.last_local_id = last_local_id;
             n.status = status;
             n.uncertain = false;
             Ok((changed, creds))
@@ -180,15 +202,22 @@ impl Authenticator {
         &mut self,
         f: impl FnOnce(&mut Contents) -> Result<T>,
     ) -> std::result::Result<T, ErrorStatus> {
+        self.with_nv(|n, t| n.update(t, f))
+    }
+
+    pub(super) fn update_nv_credentials(
+        &mut self,
+        f: impl FnOnce(&mut Contents) -> Result<()>,
+    ) -> std::result::Result<(), ErrorStatus> {
         self.with_nv(|n, t| {
-            let (result, after) = n.namespace.update(t, |c| {
-                ensure!(stamp(c)? == n.stamp, "namespace changed before commit");
-                let result = f(c)?;
-                Ok((result, stamp(c)?))
-            })?;
-            n.stamp = after;
-            Ok(result)
-        })
+            match n.update(t, f) {
+                Ok(()) => Ok(Ok(())),
+                // A rejected credential save has a known outcome. Do not latch
+                // uncertainty (which overrides the common dispatcher's response).
+                Err(e) if e.is::<store::StorageFull>() => Ok(Err(ErrorStatus::KeyStoreFull)),
+                Err(e) => Err(e),
+            }
+        })?
     }
 
     pub(super) fn persist_sign_count(&mut self, id: &[u8], sign_count: u32) -> Result<()> {

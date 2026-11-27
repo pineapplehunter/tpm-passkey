@@ -237,7 +237,13 @@ pub fn load_ctap2_credentials() -> Result<Vec<StoredCtap2Credential>> {
 pub fn load_ctap2_credentials_from_dir(
     dir: impl AsRef<Path>,
 ) -> Result<Vec<StoredCtap2Credential>> {
-    block_on_store(load_ctap2_credentials_async(dir.as_ref()))
+    load_credentials_with_highest_id(dir.as_ref()).map(|(credentials, _)| credentials)
+}
+
+pub(crate) fn load_credentials_with_highest_id(
+    dir: &Path,
+) -> Result<(Vec<StoredCtap2Credential>, i64)> {
+    block_on_store(load_ctap2_credentials_async(dir))
 }
 
 pub fn load_credential_summaries_from_dir(
@@ -246,16 +252,34 @@ pub fn load_credential_summaries_from_dir(
     block_on_store(load_credential_summaries_async(dir.as_ref()))
 }
 
-pub(crate) fn is_storage_full(report: &color_eyre::Report) -> bool {
-    report.chain().any(|cause| {
-        // SQLx exposes SQLite's numeric result code as a decimal string.
-        if let Some(sqlx::Error::Database(db)) = cause.downcast_ref::<sqlx::Error>() {
-            return db.code().as_deref() == Some("13"); // SQLITE_FULL
-        }
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| matches!(io.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
-    })
+/// Known capacity rejection before writing (size limit or exhausted local
+/// listing IDs), or SQLITE_FULL from a
+/// credential write statement whose transaction has been rolled back.
+#[derive(Debug)]
+pub(crate) struct StorageFull;
+
+impl std::fmt::Display for StorageFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("insufficient credential storage")
+    }
+}
+
+impl std::error::Error for StorageFull {}
+
+async fn classify_write_error(
+    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    error: color_eyre::Report,
+) -> color_eyre::Report {
+    // SQLx exposes the numeric SQLITE_FULL result code as a decimal string.
+    if let Some(sqlx::Error::Database(db)) = error.downcast_ref::<sqlx::Error>()
+        && db.code().as_deref() == Some("13")
+    {
+        return match tx.rollback().await {
+            Ok(()) => StorageFull.into(),
+            Err(e) => color_eyre::Report::new(e).wrap_err("credential write rollback failed"),
+        };
+    }
+    error
 }
 
 pub fn save_ctap2_credentials(credentials: &[StoredCtap2Credential]) -> Result<()> {
@@ -550,18 +574,34 @@ async fn load_credential_summaries_async(dir: &Path) -> Result<Vec<StoredCredent
         .collect())
 }
 
-async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Credential>> {
+async fn load_ctap2_credentials_async(dir: &Path) -> Result<(Vec<StoredCtap2Credential>, i64)> {
     nv_namespace::reject_marked_directory(dir)?;
     let database_path = credentials_database_path_in_dir(dir);
-    if !database_path.exists() {
-        return Ok(Vec::new());
+    if !database_path.try_exists()? {
+        return Ok((Vec::new(), 0));
     }
 
     let pool = open_database(dir).await?;
-    // The assertion path reverses this oldest-first order (section 6.2.2). Local IDs
-    // preserve registration order even when timestamps tie or rows are rewritten.
-    let rows = sqlx::query(
-        "SELECT m.credential_id, m.rp_id, m.discoverable, m.user_handle, m.user_name, m.user_display_name, \
+    // The assertion path reverses this oldest-first order (section 6.2.2).
+    let rows = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
+        .push(" ORDER BY m.local_id")
+        .build()
+        .fetch_all(&pool)
+        .await
+        .wrap_err_with(|| format!("loading credentials from {}", database_path.display()))?;
+    let Some(last) = rows.last() else {
+        return Ok((Vec::new(), 0));
+    };
+    let highest = last.try_get("local_id")?;
+    let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
+    let credentials = rows
+        .into_iter()
+        .map(|row| authenticated_credential(row, &key))
+        .collect::<Result<_>>()?;
+    Ok((credentials, highest))
+}
+
+const CREDENTIAL_SELECT: &str = "SELECT m.local_id, m.credential_id, m.rp_id, m.discoverable, m.user_handle, m.user_name, m.user_display_name, \
                 m.sign_count, m.integrity_mac, m.cred_protect, h.format_version AS sealed_version, h.signing_key_name, \
                 h.tpm_private AS sealed_private, h.tpm_public AS sealed_public, \
                  p.policy_selection, p.policy_digest, p.policy_ref, p.authority_name, p.authority_signature, p.policy_version, \
@@ -575,116 +615,229 @@ async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Crede
            ON p.credential_id = m.credential_id AND p.slot_kind = 'primary' \
          LEFT JOIN credential_keyslots r \
            ON r.credential_id = m.credential_id AND r.slot_kind = 'migration' \
-         LEFT JOIN credential_tokens t ON t.keyslot_id = r.keyslot_id \
-         ORDER BY m.local_id",
-    )
-    .fetch_all(&pool)
-    .await
-    .wrap_err_with(|| format!("loading credentials from {}", database_path.display()))?;
+         LEFT JOIN credential_tokens t ON t.keyslot_id = r.keyslot_id";
 
-    rows.into_iter()
-        .map(|row| {
-            let sign_count: i64 = row.try_get("sign_count")?;
-            let policy_selection: Option<String> = row.try_get("policy_selection")?;
-            let policy_digest: Option<Vec<u8>> = row.try_get("policy_digest")?;
-            let policy_ref: Option<Vec<u8>> = row.try_get("policy_ref")?;
-            let authority_name: Option<Vec<u8>> = row.try_get("authority_name")?;
-            let authority_signature: Option<Vec<u8>> = row.try_get("authority_signature")?;
-            let policy_version: u32 = row
-                .try_get::<i64, _>("policy_version")?
-                .try_into()
-                .wrap_err("invalid policy_version")?;
-            let migration_label: Option<String> = row.try_get("migration_label")?;
-            let primary_tpm_key: Vec<u8> = row.try_get("primary_tpm_key")?;
-            let primary_public_key: String = row.try_get("primary_public_key")?;
-            let migration_tpm_key: Option<Vec<u8>> = row.try_get("migration_tpm_key")?;
-            let migration_public_key: Option<String> = row.try_get("migration_public_key")?;
-            let encrypted_auth: Option<Vec<u8>> = row.try_get("encrypted_auth")?;
-            let integrity_mac: Option<Vec<u8>> = row.try_get("integrity_mac")?;
+fn authenticated_credential(
+    row: sqlx::sqlite::SqliteRow,
+    key: &[u8; 32],
+) -> Result<StoredCtap2Credential> {
+    let sign_count: i64 = row.try_get("sign_count")?;
+    let policy_selection: Option<String> = row.try_get("policy_selection")?;
+    let policy_digest: Option<Vec<u8>> = row.try_get("policy_digest")?;
+    let policy_ref: Option<Vec<u8>> = row.try_get("policy_ref")?;
+    let authority_name: Option<Vec<u8>> = row.try_get("authority_name")?;
+    let authority_signature: Option<Vec<u8>> = row.try_get("authority_signature")?;
+    let policy_version: u32 = row
+        .try_get::<i64, _>("policy_version")?
+        .try_into()
+        .wrap_err("invalid policy_version")?;
+    let migration_label: Option<String> = row.try_get("migration_label")?;
+    let primary_tpm_key: Vec<u8> = row.try_get("primary_tpm_key")?;
+    let primary_public_key: String = row.try_get("primary_public_key")?;
+    let migration_tpm_key: Option<Vec<u8>> = row.try_get("migration_tpm_key")?;
+    let migration_public_key: Option<String> = row.try_get("migration_public_key")?;
+    let encrypted_auth: Option<Vec<u8>> = row.try_get("encrypted_auth")?;
+    let integrity_mac: Option<Vec<u8>> = row.try_get("integrity_mac")?;
 
-            let primary_key = tpm_key_from_blob(&primary_tpm_key, &primary_public_key)?;
+    let primary_key = tpm_key_from_blob(&primary_tpm_key, &primary_public_key)?;
 
-            let migration_authority = match (
-                migration_label,
-                migration_tpm_key,
-                migration_public_key,
+    let migration_authority = match (
+        migration_label,
+        migration_tpm_key,
+        migration_public_key,
+        encrypted_auth,
+    ) {
+        (label, Some(tpm_key_data), Some(pub_key_data), Some(encrypted)) => {
+            if encrypted.len() > 4096 {
+                return Err(eyre!("migration envelope exceeds size limit"));
+            }
+            let encrypted_auth = ciborium::from_reader(encrypted.as_slice())
+                .wrap_err("decoding encrypted migration authorization")?;
+            let key = tpm_key_from_blob(&tpm_key_data, &pub_key_data)?;
+            Some(StoredMigrationAuthority {
+                label,
                 encrypted_auth,
-            ) {
-                (label, Some(tpm_key_data), Some(pub_key_data), Some(encrypted)) => {
-                    if encrypted.len() > 4096 {
-                        return Err(eyre!("migration envelope exceeds size limit"));
-                    }
-                    let encrypted_auth = ciborium::from_reader(encrypted.as_slice())
-                        .wrap_err("decoding encrypted migration authorization")?;
-                    let key = tpm_key_from_blob(&tpm_key_data, &pub_key_data)?;
-                    Some(StoredMigrationAuthority {
-                        label,
-                        encrypted_auth,
-                        key,
-                        last_used: row.try_get("token_last_used")?,
-                        used_count: u64::try_from(row.try_get::<i64, _>("token_used_count")?)
-                            .wrap_err("invalid migration token use count")?,
-                    })
-                }
-                (None, None, None, None) => None,
-                _ => return Err(eyre!("incomplete migration slot")),
-            };
+                key,
+                last_used: row.try_get("token_last_used")?,
+                used_count: u64::try_from(row.try_get::<i64, _>("token_used_count")?)
+                    .wrap_err("invalid migration token use count")?,
+            })
+        }
+        (None, None, None, None) => None,
+        _ => return Err(eyre!("incomplete migration slot")),
+    };
 
-            let stored = StoredCtap2Credential {
-                id: row.try_get("credential_id")?,
-                rp_id: row.try_get("rp_id")?,
-                discoverable: row.try_get::<i64, _>("discoverable")? != 0,
-                cred_protect: row
-                    .try_get::<Option<i64>, _>("cred_protect")?
-                    .map(|value| match value {
-                        1..=3 => Ok(value as u8),
-                        _ => Err(ManagementError::Integrity),
-                    })
-                    .transpose()?,
-                user_handle: row.try_get("user_handle")?,
-                user_name: row.try_get("user_name")?,
-                user_display_name: row.try_get("user_display_name")?,
-                key: primary_key,
-                policy: match (policy_selection, policy_digest) {
-                    (Some(selection), Some(digest)) => Some(StoredPcrPolicy {
-                        selection,
-                        digest,
-                        policy_ref,
-                        authority_name,
-                        authority_signature,
-                        policy_version,
-                    }),
-                    _ => None,
-                },
-                sealed: match row.try_get::<Option<i64>, _>("sealed_version")? {
-                    None => None,
-                    Some(1) => Some(tpm::SealedCredRandom {
-                        version: 1,
-                        signing_key_name: row.try_get("signing_key_name")?,
-                        private: row.try_get("sealed_private")?,
-                        public: row.try_get("sealed_public")?,
-                    }),
-                    _ => return Err(eyre!("unsupported sealed data format")),
-                },
-                migration_authority,
-                sign_count: u32::try_from(sign_count)
-                    .wrap_err_with(|| format!("invalid sign_count {}", sign_count))?,
-                integrity_mac,
-            };
+    let stored = StoredCtap2Credential {
+        id: row.try_get("credential_id")?,
+        rp_id: row.try_get("rp_id")?,
+        discoverable: row.try_get::<i64, _>("discoverable")? != 0,
+        cred_protect: row
+            .try_get::<Option<i64>, _>("cred_protect")?
+            .map(|value| match value {
+                1..=3 => Ok(value as u8),
+                _ => Err(ManagementError::Integrity),
+            })
+            .transpose()?,
+        user_handle: row.try_get("user_handle")?,
+        user_name: row.try_get("user_name")?,
+        user_display_name: row.try_get("user_display_name")?,
+        key: primary_key,
+        policy: match (policy_selection, policy_digest) {
+            (Some(selection), Some(digest)) => Some(StoredPcrPolicy {
+                selection,
+                digest,
+                policy_ref,
+                authority_name,
+                authority_signature,
+                policy_version,
+            }),
+            _ => None,
+        },
+        sealed: match row.try_get::<Option<i64>, _>("sealed_version")? {
+            None => None,
+            Some(1) => Some(tpm::SealedCredRandom {
+                version: 1,
+                signing_key_name: row.try_get("signing_key_name")?,
+                private: row.try_get("sealed_private")?,
+                public: row.try_get("sealed_public")?,
+            }),
+            _ => return Err(eyre!("unsupported sealed data format")),
+        },
+        migration_authority,
+        sign_count: u32::try_from(sign_count)
+            .wrap_err_with(|| format!("invalid sign_count {}", sign_count))?,
+        integrity_mac,
+    };
 
-            let expected_mac = stored
-                .integrity_mac
-                .as_ref()
-                .ok_or(ManagementError::Integrity)?;
-            let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
-            let computed = compute_credential_mac(&key, &stored)?;
-            if !constant_time_equal(&computed, expected_mac) {
+    let expected_mac = stored
+        .integrity_mac
+        .as_ref()
+        .ok_or(ManagementError::Integrity)?;
+    let computed = compute_credential_mac(key, &stored)?;
+    if !constant_time_equal(&computed, expected_mac) {
+        return Err(ManagementError::Integrity.into());
+    }
+
+    Ok(stored)
+}
+
+/// Compare the authorized snapshot to the authenticated row before changing its MAC.
+/// SQLite refuses the write if another writer invalidates this read snapshot.
+pub(crate) fn update_user_names(
+    dir: &Path,
+    expected: &StoredCtap2Credential,
+    name: Option<&str>,
+    display: Option<&str>,
+) -> Result<()> {
+    block_on_store(async {
+        let pool = open_database(dir).await?;
+        let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
+        let mut tx = pool.begin().await?;
+        let row = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
+            .push(" WHERE m.credential_id = ")
+            .push_bind(&expected.id)
+            .build()
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut current = authenticated_credential(row, &key)?;
+        // The CTAP cache omits the persistence MAC.
+        current.integrity_mac = None;
+        if !current.discoverable || &current != expected {
+            return Err(ManagementError::Integrity.into());
+        }
+        current.user_name = name.map(str::to_owned);
+        current.user_display_name = display.map(str::to_owned);
+        let mac = compute_credential_mac(&key, &current)?;
+        let result = sqlx::query("UPDATE credential_metadata SET user_name = ?, user_display_name = ?, integrity_mac = ? WHERE credential_id = ?")
+            .bind(name).bind(display).bind(mac).bind(&current.id).execute(&mut *tx).await;
+        match result {
+            Ok(result) if result.rows_affected() == 1 => Ok(tx.commit().await?),
+            Ok(_) => Err(ManagementError::Integrity.into()),
+            Err(error) => Err(classify_write_error(tx, error.into()).await),
+        }
+    })
+}
+
+pub(crate) fn enroll_credential(
+    dir: &Path,
+    credential: &StoredCtap2Credential,
+    expected: Option<&StoredCtap2Credential>,
+) -> Result<()> {
+    block_on_store(async {
+        let pool = open_database(dir).await?;
+        // Enrollment already requires authenticated migration settings.
+        let key = read_hmac_key(dir).map_err(|_| ManagementError::Integrity)?;
+        let mut tx = pool.begin().await?;
+        let current = if credential.discoverable {
+            let row = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
+                .push(" WHERE m.discoverable != 0 AND m.rp_id = ")
+                .push_bind(&credential.rp_id)
+                .push(" AND m.user_handle = ")
+                .push_bind(&credential.user_handle)
+                .push(" ORDER BY m.local_id LIMIT 1")
+                .build()
+                .fetch_optional(&mut *tx)
+                .await?;
+            row.map(|row| authenticated_credential(row, &key))
+                .transpose()?
+        } else {
+            None
+        };
+        let current = current.map(|mut c| {
+            c.integrity_mac = None;
+            c
+        });
+        if current.as_ref() != expected {
+            return Err(ManagementError::Integrity.into());
+        }
+
+        // Allocate before removing the old slot, even if it was the newest.
+        let highest: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(local_id), 0) FROM credential_metadata")
+                .fetch_one(&mut *tx)
+                .await?;
+        let Some(local_id) = highest.checked_add(1) else {
+            // Verify the row that bounds allocation in this transaction. A
+            // corrupt credential or colliding CTAP ID is not a capacity error.
+            let row = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
+                .push(" WHERE m.local_id = ")
+                .push_bind(highest)
+                .build()
+                .fetch_one(&mut *tx)
+                .await?;
+            authenticated_credential(row, &key)?;
+            let collision: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM credential_metadata WHERE credential_id = ?)",
+            )
+            .bind(&credential.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if collision {
                 return Err(ManagementError::Integrity.into());
             }
-
-            Ok(stored)
-        })
-        .collect()
+            return Err(StorageFull.into());
+        };
+        // Plain INSERT rejects any existing credential ID, including the slot
+        // to replace. Both changes are visible only on successful commit.
+        if let Err(error) = insert_credential(&mut tx, credential, &key, None, None, local_id).await
+        {
+            return Err(classify_write_error(tx, error).await);
+        }
+        if let Some(old) = current {
+            match sqlx::query!(
+                "DELETE FROM credential_metadata WHERE credential_id = ?1",
+                old.id
+            )
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(r) if r.rows_affected() == 1 => (),
+                Ok(_) => return Err(ManagementError::Integrity.into()),
+                Err(e) => return Err(classify_write_error(tx, e.into()).await),
+            }
+        }
+        Ok(tx.commit().await?)
+    })
 }
 
 async fn save_ctap2_credentials_async(
@@ -709,6 +862,22 @@ async fn save_ctap2_credentials_async(
     })
     .collect();
 
+    if let Err(error) =
+        replace_credential_rows(&mut tx, credentials, &integrity_key, existing_timestamps).await
+    {
+        return Err(classify_write_error(tx, error).await);
+    }
+    tx.commit()
+        .await
+        .wrap_err("committing credential store transaction")
+}
+
+async fn replace_credential_rows(
+    tx: &mut sqlx::SqliteConnection,
+    credentials: &[StoredCtap2Credential],
+    integrity_key: &[u8; 32],
+    existing_timestamps: HashMap<Vec<u8>, (String, Option<String>, i64)>,
+) -> Result<()> {
     sqlx::query!("DELETE FROM credential_metadata")
         .execute(&mut *tx)
         .await
@@ -721,8 +890,6 @@ async fn save_ctap2_credentials_async(
         .unwrap_or(0)
         .saturating_add(1);
     for credential in credentials {
-        let key = Some(compute_credential_mac(&integrity_key, credential)?);
-
         let (registered_at, last_used_at, local_id) = existing_timestamps
             .get(&credential.id)
             .map(|(registered_at, last_used_at, local_id)| {
@@ -737,7 +904,29 @@ async fn save_ctap2_credentials_async(
                 next_local_id = next_local_id.saturating_add(1);
                 (None, None, id)
             });
-        sqlx::query(
+        insert_credential(
+            tx,
+            credential,
+            integrity_key,
+            registered_at,
+            last_used_at,
+            local_id,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_credential(
+    tx: &mut sqlx::SqliteConnection,
+    credential: &StoredCtap2Credential,
+    integrity_key: &[u8; 32],
+    registered_at: Option<&str>,
+    last_used_at: Option<&str>,
+    local_id: i64,
+) -> Result<()> {
+    let key = Some(compute_credential_mac(integrity_key, credential)?);
+    sqlx::query(
             "INSERT INTO credential_metadata \
              (credential_id, rp_id, discoverable, cred_protect, user_handle, user_name, user_display_name, sign_count, integrity_mac, created_at, last_used_at, local_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, CURRENT_TIMESTAMP), ?11, ?12)",
@@ -758,10 +947,10 @@ async fn save_ctap2_credentials_async(
         .await
         .wrap_err_with(|| format!("saving credential metadata for rp_id={}", credential.rp_id))?;
 
-        let primary_tpm_key_blob = tpm_key_to_blob(&credential.key);
-        let primary_public_key_blob =
-            sec1_encode_point(&credential.key.public_key_x, &credential.key.public_key_y);
-        sqlx::query(
+    let primary_tpm_key_blob = tpm_key_to_blob(&credential.key);
+    let primary_public_key_blob =
+        sec1_encode_point(&credential.key.public_key_x, &credential.key.public_key_y);
+    sqlx::query(
             "INSERT INTO credential_keyslots \
              (credential_id, slot_kind, slot_label, policy_selection, policy_digest, policy_ref, authority_name, authority_signature, policy_version, tpm_key, public_key) \
              VALUES (?1, 'primary', NULL, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
@@ -778,19 +967,19 @@ async fn save_ctap2_credentials_async(
         .await
         .wrap_err_with(|| format!("saving primary keyslot for rp_id={}", credential.rp_id))?;
 
-        if let Some(sealed) = &credential.sealed {
-            sqlx::query("INSERT INTO credential_hmac_secret (credential_id, tpm_private, tpm_public, signing_key_name, format_version) VALUES (?, ?, ?, ?, ?)")
+    if let Some(sealed) = &credential.sealed {
+        sqlx::query("INSERT INTO credential_hmac_secret (credential_id, tpm_private, tpm_public, signing_key_name, format_version) VALUES (?, ?, ?, ?, ?)")
                 .bind(&credential.id).bind(&sealed.private).bind(&sealed.public).bind(&sealed.signing_key_name).bind(i64::from(sealed.version))
                 .execute(&mut *tx).await.wrap_err("saving sealed credential material")?;
-        }
+    }
 
-        if let Some(migration_authority) = &credential.migration_authority {
-            let migration_tpm_key_blob = tpm_key_to_blob(&migration_authority.key);
-            let migration_public_key_blob = sec1_encode_point(
-                &migration_authority.key.public_key_x,
-                &migration_authority.key.public_key_y,
-            );
-            let migration_keyslot_id = sqlx::query(
+    if let Some(migration_authority) = &credential.migration_authority {
+        let migration_tpm_key_blob = tpm_key_to_blob(&migration_authority.key);
+        let migration_public_key_blob = sec1_encode_point(
+            &migration_authority.key.public_key_x,
+            &migration_authority.key.public_key_y,
+        );
+        let migration_keyslot_id = sqlx::query(
                 "INSERT INTO credential_keyslots \
                  (credential_id, slot_kind, slot_label, policy_selection, policy_digest, tpm_key, public_key) \
                  VALUES (?1, 'migration', ?2, NULL, NULL, ?3, ?4)",
@@ -804,29 +993,26 @@ async fn save_ctap2_credentials_async(
             .wrap_err_with(|| format!("saving migration keyslot for rp_id={}", credential.rp_id))?
             .last_insert_rowid();
 
-            let mut encrypted_auth = Vec::new();
-            ciborium::into_writer(&migration_authority.encrypted_auth, &mut encrypted_auth)
-                .wrap_err("encoding encrypted migration authorization")?;
-            sqlx::query!(
-                "INSERT INTO credential_tokens \
+        let mut encrypted_auth = Vec::new();
+        ciborium::into_writer(&migration_authority.encrypted_auth, &mut encrypted_auth)
+            .wrap_err("encoding encrypted migration authorization")?;
+        sqlx::query!(
+            "INSERT INTO credential_tokens \
                  (keyslot_id, token_type, label, encrypted_auth, last_used, used_count) \
                  VALUES (?1, 'passphrase', ?2, ?3, ?4, ?5)",
-                migration_keyslot_id,
-                migration_authority.label,
-                encrypted_auth,
-                migration_authority.last_used,
-                i64::try_from(migration_authority.used_count)
-                    .wrap_err("migration token count exceeds SQLite range")?,
-            )
-            .execute(&mut *tx)
-            .await
-            .wrap_err_with(|| format!("saving migration token for rp_id={}", credential.rp_id))?;
-        }
+            migration_keyslot_id,
+            migration_authority.label,
+            encrypted_auth,
+            migration_authority.last_used,
+            i64::try_from(migration_authority.used_count)
+                .wrap_err("migration token count exceeds SQLite range")?,
+        )
+        .execute(&mut *tx)
+        .await
+        .wrap_err_with(|| format!("saving migration token for rp_id={}", credential.rp_id))?;
     }
 
-    tx.commit()
-        .await
-        .wrap_err("committing credential store transaction")
+    Ok(())
 }
 
 async fn update_ctap2_sign_count_async(
@@ -1523,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_round_trip_through_sqlite() {
+    fn credential_with_authority_round_trips_and_survives_rename() {
         let dir = test_store_dir("ctap2-round-trip");
         let credentials = vec![StoredCtap2Credential {
             id: vec![1, 2, 3, 4],
@@ -1586,7 +1772,22 @@ mod tests {
         let mut saved_meta = credentials[0].clone();
         saved_meta.integrity_mac = None;
         assert_eq!(loaded_meta, saved_meta);
-        assert!(credentials_database_path_in_dir(&dir).exists());
+        let slot_ids = || {
+            block_on_store(async {
+            Ok(sqlx::query_as::<_, (i64, Option<i64>)>("SELECT k.keyslot_id, t.token_id FROM credential_keyslots k LEFT JOIN credential_tokens t USING (keyslot_id) ORDER BY k.keyslot_id")
+                .fetch_all(&open_database(&dir).await?).await?)
+        }).unwrap()
+        };
+        let ids = slot_ids();
+        update_user_names(&dir, &saved_meta, None, Some("New display")).unwrap();
+        // A second command using the old authenticated metadata cannot overwrite the edit.
+        assert!(update_user_names(&dir, &saved_meta, Some("stale"), None).is_err());
+        let mut renamed = load_ctap2_credentials_from_dir(&dir).unwrap().remove(0);
+        renamed.integrity_mac = None;
+        saved_meta.user_name = None;
+        saved_meta.user_display_name = Some("New display".into());
+        assert_eq!(renamed, saved_meta);
+        assert_eq!(slot_ids(), ids);
         fs::remove_dir_all(&dir).expect("remove test store");
     }
 

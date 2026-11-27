@@ -179,7 +179,7 @@ impl Authenticator {
         let tpm = None;
         let (credentials, credential_load_failed) =
             match Self::load_credentials_from_disk(&store_dir) {
-                Ok(credentials) => (credentials, false),
+                Ok((credentials, _)) => (credentials, false),
                 Err(error) => {
                     log::warn!(
                         "failed to load credentials; blocking credential operations: {error:?}"
@@ -228,16 +228,22 @@ impl Authenticator {
         }
     }
 
-    fn load_credentials_from_disk(store_dir: &PathBuf) -> color_eyre::Result<Vec<Credential>> {
-        store::load_ctap2_credentials_from_dir(store_dir)
-            .map(|credentials| credentials.into_iter().map(Credential::from).collect())
+    fn load_credentials_from_disk(
+        store_dir: &PathBuf,
+    ) -> color_eyre::Result<(Vec<Credential>, i64)> {
+        store::load_credentials_with_highest_id(store_dir).map(|(credentials, highest)| {
+            (
+                credentials.into_iter().map(Credential::from).collect(),
+                highest,
+            )
+        })
     }
 
-    fn reload_credentials(&mut self) -> Result<(), ErrorStatus> {
+    fn reload_credentials(&mut self) -> Result<i64, ErrorStatus> {
         match Self::load_credentials_from_disk(&self.store_dir) {
-            Ok(credentials) => {
+            Ok((credentials, highest)) => {
                 self.credentials = credentials;
-                Ok(())
+                Ok(highest)
             }
             Err(error) => {
                 log::warn!("credential reload failed; blocking credential operations: {error:?}");
@@ -547,15 +553,16 @@ impl Authenticator {
             Some(rp_id),
         )?;
         validate_credential_descriptor_list(exclude_list, true)?;
-        let replacement_index = discoverable
+        let expected = discoverable
             .then(|| {
-                self.credentials.iter().position(|credential| {
+                self.credentials.iter().find(|credential| {
                     credential.discoverable
                         && credential.rp_id == rp_id
                         && credential.user_handle == user_handle
                 })
             })
-            .flatten();
+            .flatten()
+            .map(store::StoredCtap2Credential::from);
 
         if self.operation_is_cancelled() {
             log::error!("operation cancelled before registration approval");
@@ -592,7 +599,7 @@ impl Authenticator {
         self.consume_pin_uv_auth_token_after_user_presence();
 
         if discoverable
-            && replacement_index.is_none()
+            && expected.is_none()
             && self
                 .credentials
                 .iter()
@@ -711,11 +718,7 @@ impl Authenticator {
         if self.operation_is_cancelled() {
             return Err(ErrorStatus::KeepaliveCancel);
         }
-        let previous_credentials = self.credentials.clone();
-        if let Some(index) = replacement_index {
-            self.credentials.remove(index);
-        }
-        self.credentials.push(Credential {
+        let new = Credential {
             id: credential_id,
             rp_id: rp_id.to_owned(),
             discoverable,
@@ -735,15 +738,8 @@ impl Authenticator {
             sealed,
             migration_authority,
             sign_count: 0,
-        });
-        if self.operation_is_cancelled() {
-            self.credentials = previous_credentials;
-            return Err(ErrorStatus::KeepaliveCancel);
-        }
-        if let Err(error) = self.save_credentials() {
-            self.credentials = previous_credentials;
-            return Err(error);
-        }
+        };
+        self.enroll_credential(new, expected.as_ref())?;
 
         log::info!(
             "created TPM-backed credential rp_id={} total_credentials={}",
@@ -1228,7 +1224,7 @@ impl Authenticator {
             }
         }
         validate_pin_uv_protocol(Some(protocol))?;
-        if self.tpm_path.is_some() {
+        if self.tpm_path.is_some() && sub_command != 1 {
             self.reload_credentials()?;
         }
         let permission_rp_id = if matches!(sub_command, 6 | 7) {
@@ -1252,6 +1248,11 @@ impl Authenticator {
 
         match sub_command {
             1 => {
+                // Take count and allocator bound from the same credential snapshot.
+                let highest = match &self.nv {
+                    Some(n) => n.last_local_id,
+                    None => self.reload_credentials()?,
+                };
                 let count = self
                     .credentials
                     .iter()
@@ -1260,7 +1261,7 @@ impl Authenticator {
                 Ok(encode_response(
                     cbor!({
                         1 => count as u64,
-                        2 => MAX_RESIDENT_CREDENTIALS.saturating_sub(count) as u64,
+                        2 => (MAX_RESIDENT_CREDENTIALS.saturating_sub(count) as u64).min(i64::MAX.abs_diff(highest)),
                     })
                     .unwrap(),
                 ))
@@ -1445,19 +1446,27 @@ impl Authenticator {
         if self.credentials[credential_index].user_handle != user_id {
             return Err(ErrorStatus::InvalidParameter);
         }
-        let previous_name = self.credentials[credential_index].user_name.clone();
-        let previous_display_name = self.credentials[credential_index].user_display_name.clone();
-        self.credentials[credential_index].user_name = map_text(user, "name")
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        self.credentials[credential_index].user_display_name = map_text(user, "displayName")
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        if let Err(error) = self.save_credentials() {
-            self.credentials[credential_index].user_name = previous_name;
-            self.credentials[credential_index].user_display_name = previous_display_name;
-            return Err(error);
+        let name = map_text(user, "name").filter(|s| !s.is_empty());
+        let display = map_text(user, "displayName").filter(|s| !s.is_empty());
+        if self.nv.is_some() {
+            self.update_nv_credentials(|c| {
+                // Binding::update verifies the authenticated snapshot used for authorization.
+                let current = c
+                    .credentials
+                    .iter_mut()
+                    .find(|c| c.id == id && c.discoverable && c.user_handle == user_id)
+                    .ok_or(ManagementError::Integrity)?;
+                current.user_name = name.map(str::to_owned);
+                current.user_display_name = display.map(str::to_owned);
+                Ok(())
+            })?;
+        } else {
+            let expected = store::StoredCtap2Credential::from(&self.credentials[credential_index]);
+            store::update_user_names(&self.store_dir, &expected, name, display)
+                .map_err(Self::credential_write_error)?;
         }
+        self.credentials[credential_index].user_name = name.map(str::to_owned);
+        self.credentials[credential_index].user_display_name = display.map(str::to_owned);
         self.management = None;
         Ok(encode_empty_response())
     }
@@ -1690,31 +1699,51 @@ impl Authenticator {
         })
     }
 
-    fn save_credentials(&mut self) -> Result<(), ErrorStatus> {
-        let credentials: Vec<store::StoredCtap2Credential> = self
-            .credentials
-            .iter()
-            .map(store::StoredCtap2Credential::from)
-            .collect();
-        if self.nv.is_some() {
-            return self.update_nv(|c| {
-                c.credentials = credentials;
-                Ok(())
-            });
+    fn credential_write_error(error: color_eyre::Report) -> ErrorStatus {
+        log::warn!("failed to write CTAP2 credential store: {error:?}");
+        if error.is::<store::StorageFull>() {
+            ErrorStatus::KeyStoreFull
+        } else {
+            ErrorStatus::OperationDenied
         }
-        store::save_ctap2_credentials_to_dir(&self.store_dir, &credentials).map_err(|error| {
-            log::warn!("failed to save CTAP2 credential store: {error:?}");
-            if store::is_storage_full(&error) {
-                ErrorStatus::KeyStoreFull
-            } else {
-                ErrorStatus::OperationDenied
-            }
-        })?;
-        log::info!(
-            "saved {} TPM-backed CTAP2 credentials to SQLite store {}",
-            credentials.len(),
-            store::credentials_database_path_in_dir(&self.store_dir).display()
-        );
+    }
+
+    fn enroll_credential(
+        &mut self,
+        new: Credential,
+        expected: Option<&store::StoredCtap2Credential>,
+    ) -> Result<(), ErrorStatus> {
+        let stored = store::StoredCtap2Credential::from(&new);
+        if self.operation_is_cancelled() {
+            return Err(ErrorStatus::KeepaliveCancel);
+        }
+        if self.nv.is_some() {
+            self.update_nv_credentials(|c| {
+                let slot = c.credentials.iter().position(|old| {
+                    stored.discoverable
+                        && old.discoverable
+                        && old.rp_id == stored.rp_id
+                        && old.user_handle == stored.user_handle
+                });
+                if slot.map(|i| &c.credentials[i]) != expected
+                    || c.credentials.iter().any(|old| old.id == stored.id)
+                {
+                    return Err(ManagementError::Integrity.into());
+                }
+                if let Some(i) = slot {
+                    c.credentials.remove(i);
+                }
+                c.credentials.push(stored);
+                Ok(())
+            })?;
+        } else {
+            store::enroll_credential(&self.store_dir, &stored, expected)
+                .map_err(Self::credential_write_error)?;
+        }
+        if let Some(old) = expected {
+            self.credentials.retain(|c| c.id != old.id);
+        }
+        self.credentials.push(new);
         Ok(())
     }
 

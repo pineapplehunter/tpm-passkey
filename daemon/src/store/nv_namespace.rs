@@ -14,6 +14,11 @@ use std::os::unix::fs::DirBuilderExt;
 const MARKER: &str = ".pnv2-namespace";
 const APP_ID: i64 = 0x504e5632;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static WRITE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_BYTES) };
+}
+
 const SCHEMA: &str = "CREATE TABLE pnv_namespace (slot INTEGER PRIMARY KEY CHECK(slot=1), generation BLOB NOT NULL, payload BLOB NOT NULL, mac BLOB NOT NULL) STRICT";
 
 pub(super) fn reject_marked_directory(dir: &Path) -> Result<()> {
@@ -48,7 +53,7 @@ pub struct Contents {
     pub migration: Option<MigrationConfig>,
     // Authenticated together with credentials. Never reset the high-water mark
     // on deletion, full CTAP save or authorized reset.
-    last_local_id: i64,
+    pub(crate) last_local_id: i64,
     listing: std::collections::BTreeMap<Vec<u8>, Listing>,
 }
 
@@ -105,10 +110,7 @@ impl Contents {
                     m.sign_count = c.sign_count;
                 }
             } else {
-                self.last_local_id = self
-                    .last_local_id
-                    .checked_add(1)
-                    .ok_or_else(|| eyre!("credential ID space exhausted"))?;
+                self.last_local_id = self.last_local_id.checked_add(1).ok_or(StorageFull)?;
                 self.listing.insert(
                     c.id.clone(),
                     Listing {
@@ -295,7 +297,7 @@ impl NvNamespace {
         tpm: &mut Tpm,
         f: impl FnOnce(&mut Contents) -> Result<T>,
     ) -> Result<T> {
-        self.transaction(tpm, true, None, |s, _, _| f(s))
+        self.transaction(tpm, true, None, None, |s, _, _| f(s))
     }
 
     /// Worker-only: maintain exclusive ownership of both the installation and
@@ -306,10 +308,15 @@ impl NvNamespace {
         tpm: &mut Tpm,
         write: bool,
         deadline: Option<std::time::Instant>,
+        expected_status: Option<PinStatus>,
         f: impl FnOnce(&mut Contents, &mut Tpm, &str) -> Result<T>,
     ) -> Result<T> {
-        let (g, k) = tpm.with_stable_namespace(self.index, &self.instance, |g, k| {
-            Ok((g, zeroize::Zeroizing::new(*k)))
+        let (g, k) = tpm.with_stable_pin_status(self.index, &self.instance, |s, k| {
+            ensure!(
+                expected_status.is_none_or(|expected| expected == s),
+                "PIN state changed during command"
+            );
+            Ok((s.generation, zeroize::Zeroizing::new(*k)))
         })?;
         block_on_store(async {
             let pool = self.connect().await?;
@@ -322,7 +329,9 @@ impl NvNamespace {
             let result = f(&mut n.contents, tpm, &now)?;
             if write {
                 n.contents.sync_listing(&now)?;
-                put(&mut tx, &k, &g, &n, false).await?;
+                if let Err(error) = put(&mut tx, &k, &g, &n, false).await {
+                    return Err(classify_write_error(tx, error).await);
+                }
             }
             // A deadline that passed during encoding or SQLite lock contention
             // must not authorize a late commit. Once commit starts the response
@@ -392,7 +401,12 @@ async fn put(
 ) -> Result<()> {
     let mut bytes = Vec::new();
     ciborium::into_writer(n, &mut bytes)?;
-    ensure!(bytes.len() <= MAX_BYTES, "NV namespace exceeds size limit");
+    let limit = MAX_BYTES;
+    #[cfg(test)]
+    let limit = limit.min(WRITE_BYTES.get());
+    if bytes.len() > limit {
+        return Err(StorageFull.into());
+    }
     let tag = mac(key, g, &bytes)?.finalize().into_bytes();
     let sql = if fresh {
         "INSERT INTO pnv_namespace (generation,payload,mac,slot) VALUES (?,?,?,1)"

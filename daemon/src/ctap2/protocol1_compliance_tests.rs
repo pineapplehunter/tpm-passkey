@@ -98,6 +98,8 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     let ns = open()?;
     ns.provision_fresh(&mut tpm)?;
     ns.update(&mut tpm, |c| {
+        // Synthetic authenticated high water: only four listing IDs remain.
+        c.last_local_id = i64::MAX - 4;
         c.migration = Some(migration_crypto::create_configuration("test setup phrase")?);
         Ok(())
     })?;
@@ -119,8 +121,8 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     };
     assert!(!info(&mut auth));
     // Register two actual TPM credentials, then sign both using a continuation.
-    for id in [2u8, 3] {
-        let mc = cmd(
+    let make = |id: u8| {
+        cmd(
             Ctap2Command::MakeCredential,
             cbor!({
                 1 => bytes([4; 32]), 2 => {"id" => "example.com"}, 3 => {"id" => bytes([id])},
@@ -128,8 +130,11 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
                 6 => {"hmac-secret" => false}, 7 => {"rk" => true}
             })
             .unwrap(),
-        );
-        let registered = response_map(&auth.handle_cbor(&mc));
+        )
+    };
+    // Replacing user 2 must leave user 3 usable and make user 2 newest.
+    for id in [2u8, 3, 2] {
+        let registered = response_map(&auth.handle_cbor(&make(id)));
         // An explicit false from the platform requests no signed extension output.
         assert_eq!(map_bytes(&registered, 2)[32], 0x41); // UP + AT, not ED
     }
@@ -148,10 +153,64 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
         auth.handle_cbor(&[8]),
         error_response(ErrorStatus::NotAllowed)
     );
+    for (request, user) in [(ga.as_slice(), 2u8), (&[8], 3)] {
+        let response = response_map(&auth.handle_cbor(request));
+        let entity = map_map(&response, 4).unwrap();
+        assert_eq!(super::map_bytes(entity, "id"), Some([user].as_slice()));
+    }
+    // Snapshot the authenticated payload (including counters and listing IDs),
+    // not the worker's transient CTAP cache.
+    let payload = || -> color_eyre::Result<Vec<u8>> {
+        let db = store::credentials_database_path_in_dir(&dir);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display())).await?;
+                Ok(
+                    sqlx::query_scalar("SELECT payload FROM pnv_namespace WHERE slot=1")
+                        .fetch_one(&pool)
+                        .await?,
+                )
+            })
+    };
+    use store::nv_namespace::WRITE_BYTES;
+    let before = payload()?;
+    let normal_limit = WRITE_BYTES.replace(1);
+    for id in [2, 4] {
+        assert_eq!(
+            auth.handle_cbor(&make(id)),
+            error_response(ErrorStatus::KeyStoreFull)
+        );
+        assert_eq!(payload()?, before);
+    }
+    WRITE_BYTES.set(normal_limit);
+    let newest_listing_id = |a: &mut Authenticator| {
+        a.with_nv_management(|ns, t| {
+            ns.read(t, |c| {
+                Ok(c.summary(c.credentials.last().unwrap())?.local_id)
+            })
+        })
+    };
+    assert_eq!(newest_listing_id(&mut auth)?, i64::MAX - 1);
+    response_map(&auth.handle_cbor(&make(2)));
+    assert_eq!(newest_listing_id(&mut auth)?, i64::MAX);
+    let before = payload()?;
+    for id in [2, 4] {
+        assert_eq!(
+            auth.handle_cbor(&make(id)),
+            error_response(ErrorStatus::KeyStoreFull)
+        );
+        assert_eq!(payload()?, before);
+    }
+    // An assertion against the retained slot still commits at exhaustion.
     response_map(&auth.handle_cbor(&ga));
-    response_map(&auth.handle_cbor(&[8]));
     exercise_client_pin(&mut auth);
     assert!(info(&mut auth));
+    assert_eq!(
+        auth.handle_cbor(&make(4)),
+        error_response(ErrorStatus::PuatRequired)
+    );
     let secret = EphemeralSecret::generate();
     shared_keys(&mut auth, &secret);
     assert_eq!(
@@ -198,9 +257,15 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
         cbor!({1=>1,3=>1,4=>bytes(auth_param(token.as_slice().try_into().unwrap(), &[1]))})
             .unwrap(),
     );
+    let counts = response_map(&auth.handle_cbor(&metadata));
+    assert_eq!(map_integer(&counts, 1), Some(2));
+    assert_eq!(map_integer(&counts, 2), Some(0));
     assert_eq!(
-        map_integer(&response_map(&auth.handle_cbor(&metadata)), 1),
-        Some(2)
+        auth.handle_cbor(&cmd(
+            Ctap2Command::CredentialManagement,
+            cbor!({1=>1}).unwrap()
+        )),
+        error_response(ErrorStatus::PuatRequired)
     );
     let manage = |sub: i128, params: Value| {
         let message = management_auth_message(sub, Some(params.as_map().unwrap()));
@@ -220,12 +285,20 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     )));
     let user_id = super::map_bytes(map_map(&first, 6).unwrap(), "id").unwrap();
     let update=manage(7,cbor!({2=>map_value(&first,7).unwrap().clone(),3=>{"id"=>bytes(user_id),"name"=>"updated"}}).unwrap());
-    assert_eq!(auth.handle_cbor(&update), encode_empty_response());
+    let before = payload()?;
+    WRITE_BYTES.set(before.len());
+    assert_eq!(
+        auth.handle_cbor(&update),
+        error_response(ErrorStatus::KeyStoreFull)
+    );
+    assert_eq!(payload()?, before);
     let delete = manage(
         6,
         cbor!({2=>map_value(&second,7).unwrap().clone()}).unwrap(),
     );
     assert_eq!(auth.handle_cbor(&delete), encode_empty_response());
+    assert_eq!(auth.handle_cbor(&update), encode_empty_response());
+    WRITE_BYTES.set(normal_limit);
     drop(auth);
     let mut tpm = tpm::Tpm::connect_test_swtpm(port)?;
     let ns = open()?;
@@ -276,6 +349,26 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
         error_response(ErrorStatus::IntegrityFailure)
     );
     assert!(!path.exists());
+    std::fs::rename(dir.join("offline"), &path)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(async {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display())).await?;
+            sqlx::query("UPDATE pnv_namespace SET mac=zeroblob(32)")
+                .execute(&pool)
+                .await?;
+            pool.close().await;
+            Ok::<_, sqlx::Error>(())
+        })?;
+    WRITE_BYTES.set(1);
+    for request in [make(4), update] {
+        assert_eq!(
+            auth.handle_cbor(&request),
+            error_response(ErrorStatus::IntegrityFailure)
+        );
+    }
+    WRITE_BYTES.set(normal_limit);
     Ok(())
 }
 

@@ -260,11 +260,11 @@ fn authenticated_exclusion_preserves_cached_presence_and_permissions() {
 
 #[test]
 fn management_does_not_consume_permissions_but_expiry_discards_continuation() {
-    let mut auth = Authenticator::default();
-    auth.credentials.push(credential());
-    let mut second = credential();
+    let mut auth = tests::authenticator_with_credential("example.test", vec![1]);
+    let mut second = auth.credentials[0].clone();
+    second.id = vec![2];
     second.rp_id = "second.test".into();
-    auth.credentials.push(second);
+    auth.enroll_credential(second, None).unwrap();
     auth.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: Zeroizing::new(vec![42; 32]),
@@ -297,6 +297,7 @@ fn management_does_not_consume_permissions_but_expiry_discards_continuation() {
         Err(ErrorStatus::NotAllowed)
     );
     assert!(auth.management.is_none());
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
 }
 
 #[test]

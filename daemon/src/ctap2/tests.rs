@@ -301,7 +301,12 @@ fn unreadable_credentials_never_become_an_empty_writable_store() {
     std::fs::write(&key_path, [0; 31]).unwrap();
     assert!(store::load_ctap2_credentials_from_dir(&dir).is_err());
     // Existing cached state must not be saved without its MAC if key I/O fails.
-    assert_eq!(auth.save_credentials(), Err(ErrorStatus::OperationDenied));
+    let mut new = auth.credentials[0].clone();
+    new.id = vec![2];
+    assert_eq!(
+        auth.enroll_credential(new, None),
+        Err(ErrorStatus::OperationDenied)
+    );
     let mut restarted = Authenticator::new(dir.clone(), None);
     assert!(restarted.credential_load_failed);
     for command in [
@@ -2158,12 +2163,22 @@ fn management_edits_check_auth_presence_then_fields_then_protocol() {
 }
 
 #[test]
-fn credential_metadata_update_rolls_back_on_sqlite_full() {
-    let mut auth = authenticator_with_credential("example.com", vec![1]);
+fn credential_rename_does_not_allocate_keyslots_but_creation_needs_space() {
+    let mut auth = authenticator_with_credentials(
+        "example.com",
+        vec![
+            test_credential(vec![1], "example.com", 2),
+            test_credential(vec![2], "example.com", 5),
+        ],
+    );
+    store::update_ctap2_sign_count_in_dir(&auth.store_dir, &[1], 3).unwrap();
+    auth.reload_credentials().unwrap();
     let old = auth.credentials[0].clone();
-    let persisted = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
-    // Exhaust an AUTOINCREMENT rowid rather than exhausting the host disk.
-    // SQLite itself returns SQLITE_FULL during the transaction's keyslot insert.
+    // Unrelated usage on disk is newer than this dispatcher's cache.
+    store::update_ctap2_sign_count_in_dir(&auth.store_dir, &[2], 6).unwrap();
+    let mut persisted = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    let mut summaries = store::load_credential_summaries_from_dir(&auth.store_dir).unwrap();
+    // Exhaust the keyslot sequence, not the host disk.
     let path = store::credentials_database_path_in_dir(&auth.store_dir);
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display())).await.unwrap();
@@ -2179,13 +2194,144 @@ fn credential_metadata_update_rolls_back_on_sqlite_full() {
             Some(params),
             true
         )),
-        error_response(ErrorStatus::KeyStoreFull)
+        encode_empty_response()
     );
-    assert_eq!(auth.credentials[0], old);
+    let after = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    persisted[0].user_name = Some("changed".into());
+    persisted[0].user_display_name = None;
+    assert_ne!(persisted[0].integrity_mac, after[0].integrity_mac);
+    persisted[0]
+        .integrity_mac
+        .clone_from(&after[0].integrity_mac);
+    assert_eq!(after, persisted);
+    for s in &mut summaries {
+        if s.id == old.id {
+            s.user_name = Some("changed".into());
+        }
+    }
+    assert_eq!(
+        store::load_credential_summaries_from_dir(&auth.store_dir).unwrap(),
+        summaries
+    );
+
+    // A genuine allocating save must still report known-no-commit SQLITE_FULL
+    // and preserve the slot being replaced.
+    auth.reload_credentials().unwrap();
+    let expected = store::StoredCtap2Credential::from(&auth.credentials[0]);
+    let mut new = old;
+    new.id = vec![3];
+    assert_eq!(
+        auth.enroll_credential(new, Some(&expected)),
+        Err(ErrorStatus::KeyStoreFull)
+    );
+    assert_eq!(auth.credentials.len(), 2);
+    assert_eq!(auth.credentials[0].id, expected.id);
     assert_eq!(
         store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap(),
-        persisted
+        after
     );
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
+fn exhausted_local_id_allows_existing_credential_updates() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    // Set only the legacy listing ID, not a CTAP ID or any MAC-covered field.
+    let path = store::credentials_database_path_in_dir(&auth.store_dir);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                .await
+                .unwrap();
+            assert_eq!(
+                sqlx::query("UPDATE credential_metadata SET local_id = ?")
+                    .bind(i64::MAX - 1)
+                    .execute(&db)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            db.close().await;
+        });
+    let token = install_credential_management_token(&mut auth, None);
+    let metadata = credential_management_request(&token, 1, None, true);
+    assert_eq!(
+        map_integer(&response_map(&auth.handle_cbor(&metadata)), 2),
+        Some(1)
+    );
+
+    let old = auth.credentials[0].clone();
+    let mut new = old.clone();
+    new.id = vec![2];
+    auth.enroll_credential(new.clone(), Some(&store::StoredCtap2Credential::from(&old)))
+        .unwrap();
+    let expected = store::StoredCtap2Credential::from(&new);
+    let saved = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    let summaries = store::load_credential_summaries_from_dir(&auth.store_dir).unwrap();
+    assert_eq!(summaries[0].local_id, i64::MAX);
+    let result = response_map(&auth.handle_cbor(&metadata));
+    assert_eq!(map_integer(&result, 1), Some(1));
+    assert_eq!(map_integer(&result, 2), Some(0));
+    assert_eq!(
+        auth.enroll_credential(new.clone(), Some(&expected)),
+        Err(ErrorStatus::OperationDenied)
+    );
+    new.id = vec![3];
+    assert_eq!(
+        auth.enroll_credential(new, Some(&expected)),
+        Err(ErrorStatus::KeyStoreFull)
+    );
+    assert_eq!(
+        store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap(),
+        saved
+    );
+    assert_eq!(
+        store::load_credential_summaries_from_dir(&auth.store_dir).unwrap(),
+        summaries
+    );
+    store::update_user_names(&auth.store_dir, &expected, Some("updated"), None).unwrap();
+    store::update_ctap2_sign_count_in_dir(&auth.store_dir, &expected.id, 1).unwrap();
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
+fn registration_checks_the_current_slot_and_never_adopts_an_existing_id() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    let old = auth.credentials[0].clone();
+    let expected = store::StoredCtap2Credential::from(&old);
+    let mut new = old.clone();
+    new.id = vec![2];
+    // Management may change a row while the enrollment prompt is open.
+    store::update_user_names(&auth.store_dir, &expected, Some("renamed"), None).unwrap();
+    let current = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    for stale in [None, Some(&expected)] {
+        assert_eq!(
+            auth.enroll_credential(new.clone(), stale),
+            Err(ErrorStatus::OperationDenied)
+        );
+    }
+    auth.reload_credentials().unwrap();
+    let expected = store::StoredCtap2Credential::from(&auth.credentials[0]);
+    assert_eq!(
+        auth.enroll_credential(old, Some(&expected)),
+        Err(ErrorStatus::OperationDenied)
+    );
+    assert_eq!(
+        store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap(),
+        current
+    );
+    // A change to an unrelated row is not grounds to reject or overwrite it.
+    store::update_ctap2_sign_count_in_dir(&auth.store_dir, &expected.id, 1).unwrap();
+    new.discoverable = false;
+    auth.enroll_credential(new, None).unwrap();
+    let loaded = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].id, expected.id);
+    assert_eq!(loaded[0].sign_count, 1);
     std::fs::remove_dir_all(auth.store_dir).unwrap();
 }
 
