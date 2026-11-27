@@ -217,6 +217,7 @@ fn tpm_key_from_blob(data: &[u8], public_key: &str) -> Result<StoredTpmKey> {
 pub struct StoredClientPinState {
     pub pin_salt: Vec<u8>,
     pub pin_verifier: Vec<u8>,
+    pub pin_code_point_length: Option<u8>,
     pub retries: u32,
     pub integrity_mac: Option<Vec<u8>>,
 }
@@ -928,7 +929,7 @@ async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPi
 
     let pool = open_database(dir).await?;
     let Some(row) = sqlx::query(
-        "SELECT pin_salt, pin_verifier, retries, integrity_mac \
+        "SELECT pin_salt, pin_verifier, retries, integrity_mac, pin_code_point_length \
          FROM client_pin_state WHERE state_id = 1",
     )
     .fetch_optional(&pool)
@@ -942,6 +943,10 @@ async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPi
     let state = StoredClientPinState {
         pin_salt: row.try_get("pin_salt")?,
         pin_verifier: row.try_get("pin_verifier")?,
+        pin_code_point_length: row
+            .try_get::<Option<i64>, _>("pin_code_point_length")?
+            .map(u8::try_from)
+            .transpose()?,
         retries: u32::try_from(retries).wrap_err("invalid clientPIN retry count")?,
         integrity_mac: row.try_get("integrity_mac")?,
     };
@@ -972,11 +977,12 @@ async fn save_client_pin_state_async(dir: &Path, state: &StoredClientPinState) -
     let integrity_mac = compute_client_pin_mac(&key, state)?;
     sqlx::query(
         "INSERT INTO client_pin_state \
-         (state_id, pin_salt, pin_verifier, retries, integrity_mac, updated_at) \
-         VALUES (1, ?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)\
+         (state_id, pin_salt, pin_verifier, retries, integrity_mac, pin_code_point_length, updated_at) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)\
           ON CONFLICT(state_id) DO UPDATE SET \
             pin_salt = excluded.pin_salt, \
             pin_verifier = excluded.pin_verifier, \
+            pin_code_point_length = excluded.pin_code_point_length, \
             retries = excluded.retries, \
             integrity_mac = excluded.integrity_mac, \
            updated_at = CURRENT_TIMESTAMP",
@@ -985,6 +991,7 @@ async fn save_client_pin_state_async(dir: &Path, state: &StoredClientPinState) -
     .bind(&state.pin_verifier)
     .bind(i64::from(state.retries))
     .bind(integrity_mac)
+    .bind(state.pin_code_point_length.map(i64::from))
     .execute(&pool)
     .await
     .wrap_err("saving clientPIN state")?;
@@ -1125,6 +1132,14 @@ fn compute_client_pin_mac(key: &[u8; 32], state: &StoredClientPinState) -> Resul
     mac.update(&(state.pin_verifier.len() as u64).to_be_bytes());
     mac.update(&state.pin_verifier);
     mac.update(&state.retries.to_be_bytes());
+    // NULL retains exactly the historical transcript (no guessed/backfilled length).
+    if let Some(length) = state.pin_code_point_length {
+        if !(4..=63).contains(&length) {
+            return Err(eyre!("invalid clientPIN code point length"));
+        }
+        mac.update(b"PINCodePointLength v1");
+        mac.update(&[length]);
+    }
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
@@ -1208,6 +1223,7 @@ mod tests {
         let valid = StoredClientPinState {
             pin_salt: vec![0x11; 32],
             pin_verifier: vec![0x22; 32],
+            pin_code_point_length: None,
             retries: 8,
             integrity_mac: None,
         };
@@ -1238,6 +1254,25 @@ mod tests {
                     .execute(&pool).await?;
                 Ok(())
             }).unwrap();
+            assert!(load_client_pin_state_from_dir(&dir).is_err());
+        }
+        // Neither adding a guessed length to a historical row nor changing or
+        // removing a known length may authenticate under the original MAC.
+        for (saved, tampered) in [(None, Some(4)), (Some(4), Some(5)), (Some(4), None)] {
+            let mut state = valid.clone();
+            state.pin_code_point_length = saved;
+            save_client_pin_state_to_dir(&dir, &state).unwrap();
+            block_on_store(async {
+                let pool = open_database(&dir).await?;
+                sqlx::query(
+                    "UPDATE client_pin_state SET pin_code_point_length = ? WHERE state_id = 1",
+                )
+                .bind(tampered)
+                .execute(&pool)
+                .await?;
+                Ok(())
+            })
+            .unwrap();
             assert!(load_client_pin_state_from_dir(&dir).is_err());
         }
         save_client_pin_state_to_dir(&dir, &valid).unwrap();
@@ -1373,6 +1408,7 @@ mod tests {
             &StoredClientPinState {
                 pin_salt: vec![1; 32],
                 pin_verifier: vec![2; 32],
+                pin_code_point_length: Some(4),
                 retries: 8,
                 integrity_mac: None,
             },

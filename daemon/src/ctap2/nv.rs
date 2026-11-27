@@ -71,7 +71,7 @@ impl Authenticator {
             client_pin: None,
             client_pin_load_failed: false,
             pending_assertion: None,
-            key_agreement: Some(EphemeralSecret::generate()),
+            key_agreement: AgreementKeys::fresh(),
             pin_uv_auth_token: None,
             consecutive_pin_mismatches: 0,
             management: None,
@@ -231,10 +231,15 @@ impl Authenticator {
         Ok(vec![0])
     }
 
-    pub(super) fn set_nv_pin(&mut self, pin: &[u8]) -> std::result::Result<Vec<u8>, ErrorStatus> {
+    pub(super) fn set_nv_pin(
+        &mut self,
+        pin: &[u8],
+        length: u8,
+    ) -> std::result::Result<Vec<u8>, ErrorStatus> {
         self.with_nv(|n, t| {
             let (index, id) = n.namespace.selector();
-            t.set_pin_nv(index, &id, n.status.generation, &pin_hash(pin))?;
+            t.set_pin_nv(index, &id, n.status.generation, &pin_hash(pin), length)?;
+            n.status.pin_code_point_length = Some(length);
             n.status.configured = true;
             Ok(())
         })?;
@@ -243,8 +248,9 @@ impl Authenticator {
 
     pub(super) fn verify_nv_pin(
         &mut self,
+        protocol: u64,
         decrypt: impl FnOnce() -> std::result::Result<Vec<u8>, ErrorStatus>,
-        replace: impl FnOnce() -> std::result::Result<Option<PinHash>, ErrorStatus>,
+        replace: impl FnOnce() -> std::result::Result<Option<(PinHash, u8)>, ErrorStatus>,
     ) -> std::result::Result<(), ErrorStatus> {
         let mut validation = Ok(());
         let result = self.with_nv(|n, t| {
@@ -268,7 +274,7 @@ impl Authenticator {
         if result == PinResult::Verified {
             return validation;
         }
-        self.key_agreement = Some(EphemeralSecret::generate());
+        self.key_agreement.regenerate(protocol)?;
         Err(match result {
             PinResult::Invalid => ErrorStatus::PinInvalid,
             PinResult::Blocked => ErrorStatus::PinBlocked,

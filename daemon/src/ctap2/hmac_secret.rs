@@ -81,7 +81,7 @@ mod tests {
         let client = EphemeralSecret::generate();
         let point = client.public_key().to_sec1_bytes();
         let key = cose_key_agreement_coordinates(point[1..33].to_vec(), point[33..].to_vec());
-        let shared = client.diffie_hellman(&auth.key_agreement.as_ref().unwrap().public_key());
+        let shared = client.diffie_hellman(&auth.key_agreement.get(protocol).unwrap().public_key());
         let (aes, mac) =
             derive_pin_uv_keys(protocol, shared.raw_secret_bytes().as_slice()).unwrap();
         (key, aes, mac)

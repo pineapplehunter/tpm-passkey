@@ -23,7 +23,17 @@ const TAG: std::ops::Range<usize> = 40..72;
 const STATE: usize = 72;
 const GENERATION: std::ops::Range<usize> = 73..105;
 const UNCONFIGURED: u8 = 0;
-const CONFIGURED: u8 = 1;
+const CONFIGURED_UNKNOWN: u8 = 1; // Original PNV2 configured lifecycle.
+const LENGTH_TAG: u8 = 0x80;
+
+fn known_length(state: u8) -> Option<u8> {
+    let length = state ^ LENGTH_TAG;
+    (4..=63).contains(&length).then_some(length)
+}
+
+fn configured(state: u8) -> bool {
+    state == CONFIGURED_UNKNOWN || known_length(state).is_some()
+}
 const RESETTING: u8 = 2;
 const MAX: u8 = 8;
 type Record = Zeroizing<[u8; LEN]>;
@@ -38,6 +48,7 @@ pub(crate) struct PinStatus {
     pub generation: Generation,
     pub epoch: [u8; 34],
     pub configured: bool,
+    pub pin_code_point_length: Option<u8>,
     pub retries: u8,
     pub power_cycle_required: bool,
 }
@@ -93,9 +104,12 @@ fn verifier(auth: &Auth, hash: &PinHash) -> Hmac<Sha256> {
     mac.update(hash.as_slice());
     mac
 }
-fn set_verifier(r: &mut Record, auth: &Auth, hash: &PinHash) {
+fn set_verifier(r: &mut Record, auth: &Auth, hash: &PinHash, length: u8) -> Result<()> {
+    ensure!((4..=63).contains(&length), "invalid PIN code point length");
+    r[STATE] = LENGTH_TAG | length;
     let bytes = Zeroizing::new(verifier(auth, hash).finalize().into_bytes());
     r[TAG].copy_from_slice(&bytes);
+    Ok(())
 }
 fn write(ctx: &mut Context, s: AuthSession, h: NvIndexHandle, r: &Record) -> Result<()> {
     attributes(ctx, s, false)?;
@@ -262,7 +276,7 @@ impl Tpm {
                         && r[4] <= MAX
                         && r[5] <= 3
                         && match r[STATE] {
-                            CONFIGURED => true,
+                            state if configured(state) => true,
                             UNCONFIGURED | RESETTING =>
                                 r[4] == MAX && r[5] == 0 && r[TAG] == [0; 32],
                             _ => false,
@@ -311,7 +325,8 @@ impl Tpm {
             let status = PinStatus {
                 generation: generation(r),
                 epoch: r[EPOCH].try_into()?,
-                configured: r[STATE] == CONFIGURED,
+                configured: configured(r[STATE]),
+                pin_code_point_length: known_length(r[STATE]),
                 retries: r[4],
                 power_cycle_required: r[4] != 0 && r[5] == 3,
             };
@@ -323,7 +338,7 @@ impl Tpm {
     pub fn pin_nv_status(&mut self, index: u32, instance: &[u8; 32]) -> Result<(Generation, bool)> {
         self.with_pin_record(index, instance, |_, _, _, _, r| {
             ensure!(r[STATE] != RESETTING, "PIN reset pending");
-            Ok((generation(r), r[STATE] == CONFIGURED))
+            Ok((generation(r), configured(r[STATE])))
         })
     }
 
@@ -334,14 +349,14 @@ impl Tpm {
         instance: &[u8; 32],
         expected: Generation,
         hash: &PinHash,
+        length: u8,
     ) -> Result<()> {
         self.with_pin_record(index, instance, |ctx, s, h, auth, r| {
             ensure!(
                 r[STATE] == UNCONFIGURED && generation(r) == expected,
                 "not an unconfigured current generation"
             );
-            set_verifier(r, auth, hash);
-            r[STATE] = CONFIGURED;
+            set_verifier(r, auth, hash, length)?;
             write(ctx, s, h, r)
         })
     }
@@ -425,9 +440,9 @@ impl Tpm {
         index: u32,
         instance: &[u8; 32],
         decrypt: impl FnOnce() -> Option<PinHash>,
-        replacement: Option<&PinHash>,
+        replacement: Option<(PinHash, u8)>,
     ) -> Result<PinResult> {
-        self.verify_pin_nv_deferred(index, instance, decrypt, || replacement.cloned())
+        self.verify_pin_nv_deferred(index, instance, decrypt, || replacement)
     }
 
     /// Called only after the old PIN matches. The caller can retain any new-PIN
@@ -437,13 +452,10 @@ impl Tpm {
         index: u32,
         instance: &[u8; 32],
         decrypt: impl FnOnce() -> Option<PinHash>,
-        replacement: impl FnOnce() -> Option<PinHash>,
+        replacement: impl FnOnce() -> Option<(PinHash, u8)>,
     ) -> Result<PinResult> {
         self.with_pin_record(index, instance, |ctx, s, h, auth, r| {
-            ensure!(
-                r[STATE] == CONFIGURED,
-                "PIN not configured or reset pending"
-            );
+            ensure!(configured(r[STATE]), "PIN not configured or reset pending");
             if r[4] == 0 {
                 return Ok(PinResult::Blocked);
             }
@@ -460,8 +472,8 @@ impl Tpm {
                 // CTAP changePIN checks the replacement only after old-PIN
                 // success and durable retry restoration. A lost final reply
                 // never authorizes a token or a host-side retry/repair.
-                if let Some(new) = replacement() {
-                    set_verifier(r, auth, &new);
+                if let Some((new, length)) = replacement() {
+                    set_verifier(r, auth, &new, length)?;
                     write(ctx, s, h, r)?;
                 }
                 Ok(PinResult::Verified)

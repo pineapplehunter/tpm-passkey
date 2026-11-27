@@ -8,6 +8,7 @@ fn new_pin_authenticator() -> Authenticator {
     let correct = Sha256::digest(b"1234");
     let salt = vec![0x31; 32];
     authenticator.client_pin = Some(ClientPinState {
+        pin_code_point_length: None,
         pin_verifier: pin_verifier(&salt, &correct[..16]),
         pin_salt: salt,
         retries: PIN_RETRIES,

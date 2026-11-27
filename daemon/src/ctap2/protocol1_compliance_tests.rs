@@ -80,6 +80,9 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut auth = Authenticator::new(dir.clone(), None);
     exercise_client_pin(&mut auth);
+    drop(auth);
+    let restarted = Authenticator::new(dir.clone(), None);
+    assert_eq!(restarted.client_pin.unwrap().pin_code_point_length, Some(5));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -153,7 +156,7 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     // new-PIN error, keep the existing PIN. Bad MAC must not consume an attempt.
     let secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(&mut auth, &secret);
-    let enc = encrypt_aes_protocol(1, &aes, &Sha256::digest(b"\x005678")[..16]).unwrap();
+    let enc = encrypt_aes_protocol(1, &aes, &Sha256::digest(REPLACEMENT)[..16]).unwrap();
     let malformed = [0u8; 32];
     let message = [malformed.as_slice(), enc.as_slice()].concat();
     let change = |sig: Vec<u8>| {
@@ -171,6 +174,11 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     );
     let retries = response_map(&auth.handle_cbor(&request(cbor!({2=>1}).unwrap())));
     assert_eq!(map_integer(&retries, 3), Some(8));
+    // getPINRetries just refreshed this status from NV after the rejection.
+    assert_eq!(
+        auth.nv.as_ref().unwrap().status.pin_code_point_length,
+        Some(5)
+    );
     let token = response_map(&auth.handle_cbor(&request(
         cbor!({1=>1,2=>9,3=>client_key(&secret),6=>bytes(&enc),9=>4}).unwrap(),
     )));
@@ -226,6 +234,7 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     assert!(info(&mut auth));
     auth.approval = Box::new(Presence);
     assert_eq!(auth.handle_cbor(&[7]), vec![0]);
+    assert_eq!(persisted_length(&mut auth), None);
     assert!(!info(&mut auth));
     assert_eq!(
         auth.handle_cbor(&ga),
@@ -260,6 +269,22 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     Ok(())
 }
 
+// Five scalars, including U+0000 and a combining mark; neither five bytes nor five graphemes.
+const REPLACEMENT: &str = "\0e\u{301}水7";
+
+fn persisted_length(auth: &mut Authenticator) -> Option<u8> {
+    if auth.nv.is_some() {
+        auth.with_nv_management(|ns, t| {
+            ns.read_with_pin_status(t, |s, _| Ok(s.pin_code_point_length))
+        })
+        .unwrap()
+    } else {
+        store::load_client_pin_state_from_dir(&auth.store_dir)
+            .unwrap()
+            .and_then(|s| s.pin_code_point_length)
+    }
+}
+
 fn exercise_client_pin(auth: &mut Authenticator) {
     let secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(auth, &secret);
@@ -275,10 +300,11 @@ fn exercise_client_pin(auth: &mut Authenticator) {
         .unwrap(),
     ));
     assert_eq!(set, vec![0, 0xa0]);
+    assert_eq!(persisted_length(auth), Some(4));
 
     let change_secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(auth, &change_secret);
-    let replacement = b"\x005678";
+    let replacement = REPLACEMENT.as_bytes();
     let mut new_pin = replacement.to_vec();
     new_pin.resize(64, 0);
     let enc_new = encrypt_aes_protocol(1, &aes, &new_pin).unwrap();
@@ -293,6 +319,7 @@ fn exercise_client_pin(auth: &mut Authenticator) {
         .unwrap(),
     ));
     assert_eq!(changed, vec![0, 0xa0]);
+    assert_eq!(persisted_length(auth), Some(5));
 
     let token_secret = EphemeralSecret::generate();
     let (aes, _) = shared_keys(auth, &token_secret);

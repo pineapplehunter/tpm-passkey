@@ -111,9 +111,16 @@ def main(phase):
             pin.change_pin('1234', '5678')
             assert ctap.get_info().options['clientPin'] is True
         elif phase == 'charge':
+            selected = pin.protocol.VERSION
+            other = 3 - selected
+            before = ctap.client_pin(selected, 2)[1]
+            unchanged = ctap.client_pin(other, 2)[1]
+            assert before != unchanged
             expect_status(CtapError.ERR.PIN_INVALID, lambda: pin.get_pin_token(
                 '1234', permissions=ClientPin.PERMISSION.CREDENTIAL_MGMT))
             assert pin.get_pin_retries()[0] == 7
+            assert ctap.client_pin(selected, 2)[1] != before
+            assert ctap.client_pin(other, 2)[1] == unchanged
         elif phase == 'retries':
             assert ctap.info.options['clientPin'] is True and pin.get_pin_retries()[0] == 7
         elif phase == 'use':

@@ -82,17 +82,27 @@ fn swtpm_pin_nv() -> Result<()> {
             let mut tpm = connect()?;
             assert_eq!(tpm.pin_nv_status(index, &id)?, (initial, false));
             assert!(
-                tpm.set_pin_nv(index, &id, [0; 32], &old().unwrap())
+                tpm.set_pin_nv(index, &id, [0; 32], &old().unwrap(), 4)
                     .is_err()
             );
-            tpm.set_pin_nv(index, &id, initial, &old().unwrap())?;
+            tpm.set_pin_nv(index, &id, initial, &old().unwrap(), 4)?;
+            // Recreate a historical PNV2 without changing its verifier.
+            tpm.with_pin_record(index, &id, |ctx, s, h, _, r| {
+                assert_eq!(known_length(r[STATE]), Some(4));
+                r[STATE] = CONFIGURED_UNKNOWN;
+                write(ctx, s, h, r)
+            })?;
             std::fs::write(id_file.with_extension("initial"), initial)?;
             drop(tpm);
             std::fs::write(&id_file, &backup)?;
             let mut tpm = connect()?;
             assert_eq!(tpm.pin_nv_status(index, &id)?, (initial, true));
+            assert_eq!(
+                tpm.with_stable_pin_status(index, &id, |s, _| Ok(s.pin_code_point_length))?,
+                None
+            );
             assert!(
-                tpm.set_pin_nv(index, &id, initial, &wrong().unwrap())
+                tpm.set_pin_nv(index, &id, initial, &wrong().unwrap(), 4)
                     .is_err()
             );
             assert!(tpm.provision_pin_nv(index, &id).is_err());
@@ -169,7 +179,7 @@ fn swtpm_pin_nv() -> Result<()> {
             );
             assert_eq!(tpm.pin_nv_retries(index, &id)?, (8, false));
             assert_eq!(
-                tpm.verify_pin_nv(index, &id, old, new().as_ref())?,
+                tpm.verify_pin_nv(index, &id, old, new().map(|hash| (hash, 9)))?,
                 PinResult::Verified
             );
             // Interrupt at the decryption boundary: on reopening, even an
@@ -183,6 +193,10 @@ fn swtpm_pin_nv() -> Result<()> {
             let restored = std::fs::read(&id_file)?.try_into().unwrap();
             let mut tpm = connect()?;
             assert_eq!(tpm.pin_nv_retries(index, &restored)?, (7, false));
+            assert_eq!(
+                tpm.with_stable_pin_status(index, &restored, |s, _| Ok(s.pin_code_point_length))?,
+                Some(9)
+            );
             assert_eq!(
                 tpm.verify_pin_nv(index, &restored, old, None)?,
                 PinResult::Invalid
@@ -268,12 +282,17 @@ fn swtpm_pin_nv() -> Result<()> {
             assert!(tpm.pin_nv_status(index, &id).is_err());
             assert!(tpm.pin_nv_retries(index, &id).is_err());
             assert!(
-                tpm.set_pin_nv(index, &id, pending, &new().unwrap())
+                tpm.set_pin_nv(index, &id, pending, &new().unwrap(), 4)
                     .is_err()
             );
             assert!(
-                tpm.verify_pin_nv(index, &id, || panic!("reset pending"), new().as_ref())
-                    .is_err()
+                tpm.verify_pin_nv(
+                    index,
+                    &id,
+                    || panic!("reset pending"),
+                    new().map(|hash| (hash, 9))
+                )
+                .is_err()
             );
             assert!(
                 tpm.begin_pin_nv_reset(index, &id, initial, || panic!("duplicate reset"))
@@ -356,7 +375,7 @@ fn swtpm_pin_nv() -> Result<()> {
                 ns.identifier(&mut tpm)?.as_slice(),
                 std::fs::read(id_file.with_extension("rotated"))?
             );
-            tpm.set_pin_nv(index, &id, pending, &wrong().unwrap())?;
+            tpm.set_pin_nv(index, &id, pending, &wrong().unwrap(), 4)?;
             assert_eq!(
                 tpm.verify_pin_nv(index, &id, new, None)?,
                 PinResult::Invalid

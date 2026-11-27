@@ -543,6 +543,7 @@ fn unsupported_and_unknown_commands_return_invalid_command() {
 fn selection_and_reset_have_no_parameters_or_response_map() {
     let mut authenticator = authenticator_with_credential("example.com", vec![1, 2, 3]);
     authenticator.client_pin = Some(ClientPinState {
+        pin_code_point_length: None,
         pin_salt: vec![0; 32],
         pin_verifier: vec![0; 32],
         retries: PIN_RETRIES,
@@ -599,7 +600,7 @@ fn protocol2_client_pin_round_trip_and_retry_state_persist() {
     let store_dir = test_store_dir("client-pin");
     let mut authenticator = Authenticator::new(store_dir.clone(), None);
     let client_secret = EphemeralSecret::generate();
-    let server_key = client_pin_key_agreement(&mut authenticator);
+    let server_key = client_pin_key_agreement(&mut authenticator, 2);
     let server_public = parse_key_agreement(&server_key).expect("valid server public key");
     let (aes_key, hmac_key) = derive_protocol2_keys(
         client_secret
@@ -681,7 +682,7 @@ fn protocol2_client_pin_round_trip_and_retry_state_persist() {
 
     for expected_status in [ErrorStatus::PinInvalid, ErrorStatus::PinAuthBlocked] {
         let retry_secret = EphemeralSecret::generate();
-        let retry_server_key = client_pin_key_agreement(&mut authenticator);
+        let retry_server_key = client_pin_key_agreement(&mut authenticator, 2);
         let retry_server_public =
             parse_key_agreement(&retry_server_key).expect("valid server public key");
         let (retry_aes_key, _) = derive_protocol2_keys(
@@ -733,7 +734,7 @@ fn protocol2_client_pin_round_trip_and_retry_state_persist() {
     assert_eq!(map_integer(&restored_map, 3), Some(5));
 
     let legacy_secret = EphemeralSecret::generate();
-    let legacy_server_key = client_pin_key_agreement(&mut restored);
+    let legacy_server_key = client_pin_key_agreement(&mut restored, 2);
     let legacy_server_public =
         parse_key_agreement(&legacy_server_key).expect("valid server public key");
     let (legacy_aes_key, _) = derive_protocol2_keys(
@@ -776,7 +777,7 @@ fn protocol2_client_pin_round_trip_and_retry_state_persist() {
 }
 
 #[test]
-fn unsupported_builtin_uv_subcommands_do_not_mint_tokens() {
+fn unsupported_client_pin_subcommands_do_not_mint_tokens() {
     let store_dir = test_store_dir("uv-token-unsupported");
     let approval_count = Arc::new(AtomicUsize::new(0));
     let mut authenticator = Authenticator::new_with_approval(
@@ -784,10 +785,12 @@ fn unsupported_builtin_uv_subcommands_do_not_mint_tokens() {
         None,
         Box::new(CountingApproval(approval_count.clone())),
     );
-    for subcommand in [6, 7] {
+    for subcommand in [6, 7, 8, u64::MAX] {
         for request in [
             cbor!({ 1 => 2, 2 => subcommand }).unwrap(),
             cbor!({ 2 => subcommand }).unwrap(),
+            cbor!({ 2 => subcommand, 9 => 0 }).unwrap(),
+            cbor!({ 1 => false, 2 => subcommand, 3 => 0 }).unwrap(),
         ] {
             assert_eq!(
                 authenticator.handle_cbor(&ctap_request(Ctap2Command::ClientPin, request)),
@@ -798,6 +801,41 @@ fn unsupported_builtin_uv_subcommands_do_not_mint_tokens() {
     assert_eq!(approval_count.load(Ordering::SeqCst), 0);
     assert!(authenticator.pin_uv_auth_token.is_none());
     let _ = std::fs::remove_dir_all(store_dir);
+}
+
+#[test]
+fn client_pin_mandatory_parameters_precede_protocol_and_pin_state() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    install_credential_management_token(&mut auth, None); // PIN already configured.
+    for (sub, required) in [
+        (3, &[3, 4, 5][..]),
+        (4, &[3, 4, 5, 6]),
+        (5, &[3, 6]),
+        (9, &[3, 6, 9]),
+    ] {
+        for &missing in required {
+            // Also carries a forbidden permissions field for the superseded getPinToken.
+            let mut body = cbor_map(cbor!({1 => 99, 2 => sub, 3 => {}, 4 => bytes([0]), 5 => bytes([0]), 6 => bytes([0]), 9 => 4}).unwrap());
+            body.retain(|(key, _)| key != &Value::from(missing));
+            assert_eq!(
+                auth.handle_cbor(&ctap_request(Ctap2Command::ClientPin, map(body))),
+                error_response(ErrorStatus::MissingParameter),
+                "sub={sub}, missing={missing}"
+            );
+        }
+    }
+    for body in [
+        cbor!({1 => 2, 2 => 3, 4 => bytes([0]), 5 => bytes([0])}),
+        cbor!({1 => 2, 2 => 5, 3 => {}, 10 => "example.com"}),
+        cbor!({1 => 99, 2 => 9, 3 => {}, 6 => bytes([0]), 9 => 1}),
+    ] {
+        assert_eq!(
+            auth.handle_cbor(&ctap_request(Ctap2Command::ClientPin, body.unwrap())),
+            error_response(ErrorStatus::MissingParameter)
+        );
+    }
+    assert_eq!(auth.client_pin.as_ref().unwrap().retries, PIN_RETRIES);
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
 }
 
 #[test]
@@ -851,7 +889,7 @@ fn client_pin_wire_shape_and_permission_validation_follow_ctap22() {
         validate_new_pin("éé".as_bytes()),
         Err(ErrorStatus::PinPolicyViolation)
     );
-    assert_eq!(validate_new_pin("éééé".as_bytes()), Ok(()));
+    assert_eq!(validate_new_pin("éééé".as_bytes()), Ok(4));
 
     let secret = EphemeralSecret::generate();
     let Value::Map(mut key) = client_key_agreement(&secret) else {
@@ -934,7 +972,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     // ── Setup: set PIN and get a token ──────────────────────────────────
 
     let client_secret = EphemeralSecret::generate();
-    let server_key = client_pin_key_agreement(&mut authenticator);
+    let server_key = client_pin_key_agreement(&mut authenticator, 2);
     let server_public = parse_key_agreement(&server_key).expect("valid server public key");
     let (aes_key, hmac_key) = derive_protocol2_keys(
         client_secret
@@ -963,7 +1001,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
 
     // Get fresh key agreement for the token call
     let client_secret2 = EphemeralSecret::generate();
-    let server_key2 = client_pin_key_agreement(&mut authenticator);
+    let server_key2 = client_pin_key_agreement(&mut authenticator, 2);
     let server_public2 = parse_key_agreement(&server_key2).expect("valid server public key");
     let (aes_key2, _) = derive_protocol2_keys(
         client_secret2
@@ -1049,7 +1087,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     );
     assert_eq!(result, Err(ErrorStatus::PinAuthInvalid));
 
-    // Re-inject token (was cleared by the previous error return)
+    // Use a fresh authorized token to isolate the RP check from the UP step above.
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: token.clone(),
@@ -1420,6 +1458,7 @@ fn zero_length_pin_uv_auth_uses_selection_statuses() {
         vec![u8::from(ErrorStatus::PinNotSet)]
     );
     authenticator.client_pin = Some(ClientPinState {
+        pin_code_point_length: None,
         pin_salt: vec![0; 32],
         pin_verifier: vec![0; 32],
         retries: PIN_RETRIES,
@@ -1871,6 +1910,80 @@ fn assertion_continuation_is_invalidated_by_expired_tokens_and_interruption() {
 }
 
 #[test]
+fn management_read_commands_check_presence_then_protocol_then_auth() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    for sub in [1, 2, 4] {
+        for (body, expected) in [
+            (
+                cbor!({1 => sub, 2 => true, 3 => 99}),
+                ErrorStatus::PuatRequired,
+            ),
+            (
+                cbor!({1 => sub, 4 => bytes([0])}),
+                ErrorStatus::MissingParameter,
+            ),
+            (
+                cbor!({1 => sub, 2 => {1 => false}, 3 => 99, 4 => bytes([0])}),
+                ErrorStatus::InvalidParameter,
+            ),
+            (
+                cbor!({1 => sub, 2 => {1 => false}, 3 => 2, 4 => bytes([0])}),
+                ErrorStatus::PinAuthInvalid,
+            ),
+        ] {
+            assert_eq!(
+                auth.handle_cbor(&ctap_request(
+                    Ctap2Command::CredentialManagement,
+                    body.unwrap()
+                )),
+                error_response(expected),
+                "sub={sub}"
+            );
+        }
+    }
+    for body in [
+        cbor!({1 => 4, 3 => 99, 4 => bytes([0])}),
+        cbor!({1 => 4, 2 => {}, 3 => 99, 4 => bytes([0])}),
+    ] {
+        assert_eq!(
+            auth.handle_cbor(&ctap_request(
+                Ctap2Command::CredentialManagement,
+                body.unwrap()
+            )),
+            error_response(ErrorStatus::MissingParameter)
+        );
+    }
+    let token = install_credential_management_token(&mut auth, None);
+    for (hash, expected) in [
+        (Value::Bool(false), ErrorStatus::CborUnexpectedType),
+        (bytes([0]), ErrorStatus::InvalidParameter),
+    ] {
+        let params = cbor_map(cbor!({1 => hash}).unwrap());
+        assert_eq!(
+            auth.handle_cbor(&credential_management_request(
+                &token,
+                4,
+                Some(params),
+                true
+            )),
+            error_response(expected)
+        );
+    }
+    let token = install_credential_management_token(&mut auth, Some("example.com"));
+    let params = cbor_map(cbor!({1 => bytes(Sha256::digest(b"example.com"))}).unwrap());
+    assert_eq!(
+        auth.handle_cbor(&credential_management_request(
+            &token,
+            4,
+            Some(params),
+            true
+        )),
+        error_response(ErrorStatus::PinAuthInvalid)
+    );
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
 fn management_edits_check_auth_presence_then_fields_then_protocol() {
     let mut auth = authenticator_with_credential("example.com", vec![1]);
     for sub in [6, 7] {
@@ -1885,6 +1998,10 @@ fn management_edits_check_auth_presence_then_fields_then_protocol() {
             (
                 cbor!({1 => sub, 2 => {2 => {"id" => bytes(vec![1]), "type" => "other"}, 3 => {"id" => bytes(vec![1])}}, 3 => 99, 4 => bytes(vec![0])}),
                 ErrorStatus::InvalidParameter,
+            ),
+            (
+                cbor!({1 => sub, 2 => {2 => false, 3 => false}, 3 => 2, 4 => bytes([0])}),
+                ErrorStatus::PinAuthInvalid,
             ),
         ] {
             assert_eq!(
@@ -2075,7 +2192,7 @@ fn authenticator_with_credentials(
         pending_assertion: None,
         client_pin: None,
         client_pin_load_failed: false,
-        key_agreement: Some(EphemeralSecret::generate()),
+        key_agreement: AgreementKeys::fresh(),
         pin_uv_auth_token: None,
         consecutive_pin_mismatches: 0,
         management: None,
@@ -2160,10 +2277,13 @@ fn credential_descriptor(id: Vec<u8>) -> Value {
     .expect("credential descriptor")
 }
 
-fn client_pin_key_agreement(authenticator: &mut Authenticator) -> Vec<(Value, Value)> {
+fn client_pin_key_agreement(
+    authenticator: &mut Authenticator,
+    protocol: u64,
+) -> Vec<(Value, Value)> {
     let response = authenticator.handle_cbor(&ctap_request(
         Ctap2Command::ClientPin,
-        cbor!({ 1 => 2, 2 => 2 }).expect("key-agreement request"),
+        cbor!({ 1 => protocol, 2 => 2 }).expect("key-agreement request"),
     ));
     let Value::Map(response) = ciborium::from_reader::<Value, _>(&response[1..]).expect("CBOR")
     else {
@@ -2211,6 +2331,7 @@ fn install_credential_management_token(
 ) -> Vec<u8> {
     let token = vec![0x33; 32];
     authenticator.client_pin = Some(ClientPinState {
+        pin_code_point_length: None,
         pin_salt: vec![0; 32],
         pin_verifier: vec![0; 32],
         retries: PIN_RETRIES,
@@ -2296,13 +2417,14 @@ fn pin_attempt_fixture(protocol: u64) -> (Authenticator, Value, [u8; 32], [u8; 3
     let salt = vec![0x31; 32];
     let hash = Sha256::digest(b"1234");
     auth.client_pin = Some(ClientPinState {
+        pin_code_point_length: None,
         pin_verifier: pin_verifier(&salt, &hash[..16]),
         pin_salt: salt,
         retries: PIN_RETRIES,
     });
     auth.persist_client_pin(auth.client_pin.as_ref().unwrap())
         .unwrap();
-    let server_key = parse_key_agreement(&client_pin_key_agreement(&mut auth)).unwrap();
+    let server_key = parse_key_agreement(&client_pin_key_agreement(&mut auth, protocol)).unwrap();
     let client_secret = EphemeralSecret::generate();
     let shared = client_secret.diffie_hellman(&server_key);
     let (aes, hmac) = derive_pin_uv_keys(protocol, shared.raw_secret_bytes().as_slice()).unwrap();
@@ -2318,20 +2440,58 @@ fn protocol_pin_mac(protocol: u64, key: &[u8; 32], message: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn reset_and_reboot_replace_both_agreement_keys() {
+    let mut auth = authenticator_with_credential("reset.example", vec![1]);
+    let keys = |a: &mut Authenticator| [1, 2].map(|p| client_pin_key_agreement(a, p));
+    let original = keys(&mut auth);
+    assert_eq!(auth.handle_cbor(&[Ctap2Command::Reset.into()]), vec![0]);
+    let reset = keys(&mut auth);
+    let restarted = keys(&mut Authenticator::new(auth.store_dir.clone(), None));
+    for i in 0..2 {
+        assert_ne!(original[i], reset[i]);
+        assert_ne!(reset[i], restarted[i]);
+    }
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
 fn client_pin_key_agreement_is_initialized_stable_and_regenerated_on_mismatch() {
     for protocol in [1, 2] {
         let (mut auth, client_key, aes, _) = pin_attempt_fixture(protocol);
-        let original = client_pin_key_agreement(&mut auth);
-        assert_eq!(original, client_pin_key_agreement(&mut auth));
+        let original = client_pin_key_agreement(&mut auth, protocol);
+        assert_eq!(original, client_pin_key_agreement(&mut auth, protocol));
+        let other = 3 - protocol;
+        let other_public = client_pin_key_agreement(&mut auth, other);
+        assert_ne!(original, other_public);
+        let platform = EphemeralSecret::generate();
+        let shared = platform.diffie_hellman(&parse_key_agreement(&other_public).unwrap());
+        let (other_aes, _) =
+            derive_pin_uv_keys(other, shared.raw_secret_bytes().as_slice()).unwrap();
+        let prepared = ctap_request(Ctap2Command::ClientPin, cbor!({
+            1 => other, 2 => 9, 3 => client_key_agreement(&platform),
+            6 => bytes(encrypt_aes_protocol(other, &other_aes, &Sha256::digest(b"1234")[..16]).unwrap()),
+            9 => 4
+        }).unwrap());
         let key = client_key.as_map().unwrap();
         let wrong = encrypt_aes_protocol(protocol, &aes, &[0; 16]).unwrap();
         assert_eq!(
             auth.get_pin_uv_auth_token(protocol, Some(key), &wrong, 4, None, false),
             Err(ErrorStatus::PinInvalid)
         );
-        let regenerated = client_pin_key_agreement(&mut auth);
+        let regenerated = client_pin_key_agreement(&mut auth, protocol);
         assert_ne!(original, regenerated);
-        assert_eq!(regenerated, client_pin_key_agreement(&mut auth));
+        assert_eq!(regenerated, client_pin_key_agreement(&mut auth, protocol));
+        assert_eq!(other_public, client_pin_key_agreement(&mut auth, other));
+        let reply = auth.handle_cbor(&prepared);
+        assert_eq!(reply[0], 0);
+        let map: Value = ciborium::from_reader(&reply[1..]).unwrap();
+        let token = map_bytes(map.as_map().unwrap(), 2).unwrap();
+        assert_eq!(
+            decrypt_aes_protocol(other, &other_aes, token)
+                .unwrap()
+                .len(),
+            32
+        );
         // A stale platform key is decapsulated, not rejected as INVALID_COMMAND.
         let old_correct =
             encrypt_aes_protocol(protocol, &aes, &Sha256::digest(b"1234")[..16]).unwrap();
@@ -2339,7 +2499,7 @@ fn client_pin_key_agreement_is_initialized_stable_and_regenerated_on_mismatch() 
             auth.get_pin_uv_auth_token(protocol, Some(key), &old_correct, 4, None, false),
             Err(ErrorStatus::PinInvalid)
         );
-        let server = parse_key_agreement(&client_pin_key_agreement(&mut auth)).unwrap();
+        let server = parse_key_agreement(&client_pin_key_agreement(&mut auth, protocol)).unwrap();
         let client = EphemeralSecret::generate();
         let shared = client.diffie_hellman(&server);
         let (aes, _) = derive_pin_uv_keys(protocol, shared.raw_secret_bytes().as_slice()).unwrap();
@@ -2357,12 +2517,10 @@ fn client_pin_key_agreement_is_initialized_stable_and_regenerated_on_mismatch() 
             .is_ok()
         );
         assert_eq!(auth.client_pin.as_ref().unwrap().retries, PIN_RETRIES);
+        let before = client_pin_key_agreement(&mut auth, protocol);
         auth.cancel_pending();
-        assert!(auth.key_agreement.is_some());
-        assert_eq!(
-            client_pin_key_agreement(&mut auth),
-            client_pin_key_agreement(&mut auth)
-        );
+        assert_ne!(before, client_pin_key_agreement(&mut auth, protocol));
+        assert_ne!(other_public, client_pin_key_agreement(&mut auth, other));
         std::fs::remove_dir_all(auth.store_dir).unwrap();
     }
 }
@@ -2372,7 +2530,7 @@ fn client_pin_malformed_hashes_charge_retries_and_regenerate_for_all_pin_operati
     for protocol in [1, 2] {
         for subcommand in [4, 5, 9] {
             let (mut auth, key, aes, hmac) = pin_attempt_fixture(protocol);
-            let original = client_pin_key_agreement(&mut auth);
+            let original = client_pin_key_agreement(&mut auth, protocol);
             let malformed = vec![0; 1];
             let new_pin = encrypt_aes_protocol(protocol, &aes, &[0; 64]).unwrap();
             let mut message = new_pin.clone();
@@ -2389,7 +2547,7 @@ fn client_pin_malformed_hashes_charge_retries_and_regenerate_for_all_pin_operati
                 error_response(ErrorStatus::PinInvalid)
             );
             assert_eq!(auth.client_pin.as_ref().unwrap().retries, 7);
-            assert_ne!(original, client_pin_key_agreement(&mut auth));
+            assert_ne!(original, client_pin_key_agreement(&mut auth, protocol));
             let stored = store::load_client_pin_state_from_dir(&auth.store_dir)
                 .unwrap()
                 .unwrap();
@@ -2434,7 +2592,7 @@ fn client_pin_attempt_is_persisted_before_decryption_and_success_restores_retrie
     auth.client_pin.as_mut().unwrap().retries = 1;
     let correct = Sha256::digest(b"1234");
     assert_eq!(
-        auth.authenticate_pin_attempt(|| {
+        auth.authenticate_pin_attempt(2, || {
             assert_eq!(
                 store::load_client_pin_state_from_dir(&dir)
                     .unwrap()
@@ -2472,11 +2630,19 @@ fn client_pin_change_checks_mac_then_old_pin_before_new_pin_ciphertext() {
         message.extend_from_slice(&correct);
         let mac = protocol_pin_mac(protocol, &hmac, &message);
         auth.client_pin.as_mut().unwrap().retries = 6;
+        auth.client_pin.as_mut().unwrap().pin_code_point_length = Some(4);
         assert_eq!(
             auth.change_pin(protocol, Some(key), &malformed, &correct, &mac),
             Err(ErrorStatus::PinAuthInvalid)
         );
         assert_eq!(auth.client_pin.as_ref().unwrap().retries, PIN_RETRIES);
+        assert_eq!(
+            store::load_client_pin_state_from_dir(&auth.store_dir)
+                .unwrap()
+                .unwrap()
+                .pin_code_point_length,
+            Some(4)
+        );
         std::fs::remove_dir_all(auth.store_dir).unwrap();
     }
 }

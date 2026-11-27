@@ -63,6 +63,32 @@ pub const AAGUID: [u8; 16] = [
     0x6c, 0x74, 0x70, 0x6d, 0xf1, 0xd0, 0x42, 0x00, 0x80, 0x01, 0x54, 0x50, 0x4d, 0x46, 0x49, 0x44,
 ];
 
+// CTAP 2.2 §6.5.5.1: initialize a key pair for each supported protocol.
+struct AgreementKeys([EphemeralSecret; 2]);
+
+impl AgreementKeys {
+    fn fresh() -> Self {
+        Self(std::array::from_fn(|_| EphemeralSecret::generate()))
+    }
+
+    fn index(protocol: u64) -> Result<usize, ErrorStatus> {
+        match protocol {
+            1 => Ok(0),
+            2 => Ok(1),
+            _ => Err(ErrorStatus::InvalidParameter),
+        }
+    }
+
+    fn get(&self, protocol: u64) -> Result<&EphemeralSecret, ErrorStatus> {
+        Ok(&self.0[Self::index(protocol)?])
+    }
+
+    fn regenerate(&mut self, protocol: u64) -> Result<(), ErrorStatus> {
+        self.0[Self::index(protocol)?] = EphemeralSecret::generate();
+        Ok(())
+    }
+}
+
 pub struct Authenticator {
     nv: Option<nv::Binding>,
     store_dir: PathBuf,
@@ -74,7 +100,7 @@ pub struct Authenticator {
     pending_assertion: Option<PendingAssertion>,
     client_pin: Option<ClientPinState>,
     client_pin_load_failed: bool,
-    key_agreement: Option<EphemeralSecret>,
+    key_agreement: AgreementKeys,
     pin_uv_auth_token: Option<PinUvAuthToken>,
     consecutive_pin_mismatches: u8,
     management: Option<ManagementState>,
@@ -87,6 +113,7 @@ pub struct Authenticator {
 struct ClientPinState {
     pin_salt: Vec<u8>,
     pin_verifier: Vec<u8>,
+    pin_code_point_length: Option<u8>,
     retries: u32,
 }
 
@@ -156,6 +183,7 @@ impl Authenticator {
             Ok(Some(state)) => Some(ClientPinState {
                 pin_salt: state.pin_salt,
                 pin_verifier: state.pin_verifier,
+                pin_code_point_length: state.pin_code_point_length,
                 retries: state.retries,
             }),
             Ok(None) => None,
@@ -179,7 +207,7 @@ impl Authenticator {
             pending_assertion: None,
             client_pin,
             client_pin_load_failed,
-            key_agreement: Some(EphemeralSecret::generate()),
+            key_agreement: AgreementKeys::fresh(),
             pin_uv_auth_token: None,
             consecutive_pin_mismatches: 0,
             management: None,
@@ -334,10 +362,14 @@ impl Authenticator {
     }
 
     pub fn cancel_pending(&mut self) {
+        self.clear_pending_authority();
+        self.key_agreement = AgreementKeys::fresh();
+    }
+
+    fn clear_pending_authority(&mut self) {
         self.pending_assertion = None;
         self.management = None;
         self.pin_uv_auth_token = None;
-        self.key_agreement = Some(EphemeralSecret::generate());
     }
 
     /// authenticatorReset (0x07): factory-resets the authenticator, deleting all
@@ -366,10 +398,7 @@ impl Authenticator {
         self.client_pin = None;
         self.client_pin_load_failed = false;
         self.consecutive_pin_mismatches = 0;
-        self.key_agreement = Some(EphemeralSecret::generate());
-        self.pin_uv_auth_token = None;
-        self.pending_assertion = None;
-        self.management = None;
+        self.cancel_pending();
         Ok(vec![0x00])
     }
 
@@ -420,6 +449,15 @@ impl Authenticator {
         let params = optional_array(&request, 4)
             .map_err(|_| ErrorStatus::CborUnexpectedType)?
             .ok_or(ErrorStatus::MissingParameter)?;
+        let pin_uv_auth_param = optional_bytes(&request, 8)?;
+        if pin_uv_auth_param == Some(&[]) {
+            return self.zero_length_pin_uv_auth();
+        }
+        let pin_uv_auth_protocol = optional_integer(&request, 9)?;
+        let pin_uv_auth_present = pin_uv_auth_param.is_some();
+        if pin_uv_auth_present {
+            validate_pin_uv_protocol(pin_uv_auth_protocol)?;
+        }
         validate_pub_key_cred_params(params)?;
         let exclude_list = optional_array(&request, 5)?;
         let extensions = optional_map(&request, 6)?;
@@ -443,9 +481,6 @@ impl Authenticator {
             Some(_) => return Err(ErrorStatus::CborUnexpectedType),
         };
         validate_attestation_formats(optional_array(&request, 11)?)?;
-        if map_value(&request, 10).is_some() {
-            return Err(ErrorStatus::InvalidParameter);
-        }
 
         if self.tpm_path.is_some() {
             self.reload_credentials()?;
@@ -455,12 +490,19 @@ impl Authenticator {
         let user_handle = map_bytes(user, "id").ok_or(ErrorStatus::MissingParameter)?;
         let user_name = map_text(user, "name");
         let user_display_name = map_text(user, "displayName");
-        let pin_uv_auth_param = optional_bytes(&request, 8)?;
-        let pin_uv_auth_protocol = optional_integer(&request, 9)?;
-        if pin_uv_auth_param == Some(&[]) {
-            return self.zero_length_pin_uv_auth();
+        let options = optional_map(&request, 7)?;
+        if let Some(options) = options {
+            log::debug!("makeCredential options: {options:?}");
         }
-        let pin_uv_auth_present = pin_uv_auth_param.is_some();
+        validate_uv_option(options, pin_uv_auth_present)?;
+        validate_make_credential_options(options)?;
+        let discoverable = options.and_then(|options| map_bool(options, "rk")) == Some(true);
+        if discoverable && !pin_uv_auth_present && self.pin_configured() {
+            return Err(ErrorStatus::PuatRequired);
+        }
+        if map_value(&request, 10).is_some() {
+            return Err(ErrorStatus::InvalidParameter);
+        }
         let user_verified = self.validate_pin_uv_auth(
             pin_uv_auth_protocol.filter(|_| pin_uv_auth_present),
             pin_uv_auth_param,
@@ -468,17 +510,6 @@ impl Authenticator {
             Ctap2PermissionFlags::MAKE_CREDENTIAL,
             Some(rp_id),
         )?;
-        let options = optional_map(&request, 7)?;
-        if let Some(options) = options {
-            log::debug!("makeCredential options: {options:?}");
-        }
-        validate_make_credential_options(options)?;
-        if !pin_uv_auth_present
-            && options.is_some_and(|options| map_bool(options, "uv") == Some(true))
-        {
-            return Err(ErrorStatus::InvalidOption);
-        }
-        let discoverable = options.and_then(|options| map_bool(options, "rk")) == Some(true);
         validate_credential_descriptor_list(exclude_list, true)?;
         let replacement_index = discoverable
             .then(|| {
@@ -489,9 +520,6 @@ impl Authenticator {
                 })
             })
             .flatten();
-        if discoverable && self.pin_configured() && !user_verified {
-            return Err(ErrorStatus::PuatRequired);
-        }
 
         if self.operation_is_cancelled() {
             log::error!("operation cancelled before registration approval");
@@ -711,11 +739,24 @@ impl Authenticator {
             .ok_or(ErrorStatus::MissingParameter)?;
         validate_client_data_hash(client_data_hash)?;
         let pin_uv_auth_param = optional_bytes(&request, 6)?;
-        let pin_uv_auth_protocol = optional_integer(&request, 7)?;
         if pin_uv_auth_param == Some(&[]) {
             return self.zero_length_pin_uv_auth();
         }
+        let pin_uv_auth_protocol = optional_integer(&request, 7)?;
         let pin_uv_auth_present = pin_uv_auth_param.is_some();
+        if pin_uv_auth_present {
+            validate_pin_uv_protocol(pin_uv_auth_protocol)?;
+        }
+        let allow_list = optional_array(&request, 3)?;
+        let hmac_input =
+            optional_map(&request, 4)?.and_then(|map| cbor_codec::map_value(map, "hmac-secret"));
+        let options = optional_map(&request, 5)?;
+        validate_uv_option(options, pin_uv_auth_present)?;
+        validate_get_assertion_options(options)?;
+        let user_presence = options.and_then(|options| map_bool(options, "up")) != Some(false);
+        if hmac_input.is_some() && !user_presence {
+            return Err(ErrorStatus::UnsupportedOption);
+        }
         let user_verified = self.validate_pin_uv_auth(
             pin_uv_auth_protocol.filter(|_| pin_uv_auth_present),
             pin_uv_auth_param,
@@ -723,20 +764,6 @@ impl Authenticator {
             Ctap2PermissionFlags::GET_ASSERTION,
             Some(rp_id),
         )?;
-        let allow_list = optional_array(&request, 3)?;
-        let hmac_input =
-            optional_map(&request, 4)?.and_then(|map| cbor_codec::map_value(map, "hmac-secret"));
-        let options = optional_map(&request, 5)?;
-        validate_get_assertion_options(options)?;
-        if !pin_uv_auth_present
-            && options.is_some_and(|options| map_bool(options, "uv") == Some(true))
-        {
-            return Err(ErrorStatus::InvalidOption);
-        }
-        let user_presence = options.and_then(|options| map_bool(options, "up")) != Some(false);
-        if hmac_input.is_some() && !user_presence {
-            return Err(ErrorStatus::UnsupportedOption);
-        }
         validate_credential_descriptor_list(allow_list, true)?;
 
         // Reload credentials from disk when running as daemon (tpm_path is set)
@@ -1019,8 +1046,12 @@ impl Authenticator {
                 .map(|value| u64::try_from(value).map_err(|_| ErrorStatus::CborUnexpectedType))
                 .transpose()
         };
-        let protocol = unsigned(1)?.map(i128::from);
         let sub_command = i128::from(unsigned(2)?.ok_or(ErrorStatus::MissingParameter)?);
+        if !matches!(sub_command, 1 | 2 | 3 | 4 | 5 | 9) {
+            // Host approval is user presence, never built-in user verification.
+            return Err(ErrorStatus::InvalidSubcommand);
+        }
+        let protocol = unsigned(1)?.map(i128::from);
         let key_agreement = optional_map(&request, 3).map_err(wrong_type)?;
         let auth_param = optional_bytes(&request, 4).map_err(wrong_type)?;
         let new_pin_enc = optional_bytes(&request, 5).map_err(wrong_type)?;
@@ -1034,18 +1065,23 @@ impl Authenticator {
             Some(_) => return Err(ErrorStatus::CborUnexpectedType),
             None => None,
         };
-        if matches!(sub_command, 6 | 7) {
-            // Host approval is user presence, never built-in user verification.
-            return Err(ErrorStatus::InvalidSubcommand);
+        // §6.5.5: check presence before protocol support; leave COSE-key and
+        // PIN validation to their ordered steps within each subcommand.
+        let required: &[i128] = match sub_command {
+            3 => &[3, 4, 5],
+            4 => &[3, 4, 5, 6],
+            5 => &[3, 6],
+            9 => &[3, 6, 9],
+            _ => &[],
+        };
+        if required
+            .iter()
+            .any(|key| map_value(&request, *key).is_none())
+            || (sub_command == 9 && permissions.is_some_and(|p| p & 0x03 != 0) && rp_id.is_none())
+        {
+            return Err(ErrorStatus::MissingParameter);
         }
-        if !matches!(sub_command, 1 | 2 | 3 | 4 | 5 | 9) {
-            return Err(ErrorStatus::InvalidSubcommand);
-        }
-        if sub_command == 1 {
-            if protocol.is_some() {
-                validate_pin_uv_protocol(protocol)?;
-            }
-        } else {
+        if sub_command != 1 || protocol.is_some() {
             validate_pin_uv_protocol(protocol)?;
         }
         log::debug!(
@@ -1081,11 +1117,7 @@ impl Authenticator {
                 .expect("PIN retries response");
                 Ok(encode_response(response))
             }
-            2 => Ok(key_agreement_response(
-                self.key_agreement
-                    .as_ref()
-                    .expect("initialized key agreement"),
-            )),
+            2 => Ok(key_agreement_response(self.key_agreement.get(protocol)?)),
             3 => self.set_pin(
                 protocol,
                 key_agreement,
@@ -1133,9 +1165,9 @@ impl Authenticator {
         // Any operation other than a continuation interrupts enumeration.
         if !matches!(sub_command, 3 | 5) {
             self.management = None;
-        }
-        if matches!(sub_command, 6 | 7) && map_value(&request, 4).is_none() {
-            return Err(ErrorStatus::PuatRequired);
+            if map_value(&request, 4).is_none() {
+                return Err(ErrorStatus::PuatRequired);
+            }
         }
         let params = optional_map(&request, 2)?;
         let protocol = optional_integer(&request, 3)?;
@@ -1150,28 +1182,26 @@ impl Authenticator {
 
         let auth_param = auth_param.ok_or(ErrorStatus::PuatRequired)?;
         let protocol = protocol.ok_or(ErrorStatus::MissingParameter)?;
-        // Delete/update (§6.8.5–6): mandatory parameters precede protocol
-        // support, which precedes inspecting the descriptor and user entities.
-        if matches!(sub_command, 6 | 7) {
+        // §§6.8.2–6: check mandatory members before protocol support; do not
+        // interpret a present rpIDHash, descriptor or user as authorization.
+        if matches!(sub_command, 4 | 6 | 7) {
             let params = params.ok_or(ErrorStatus::MissingParameter)?;
-            map_value(params, 2).ok_or(ErrorStatus::MissingParameter)?;
+            let required = if sub_command == 4 { 1 } else { 2 };
+            map_value(params, required).ok_or(ErrorStatus::MissingParameter)?;
             if sub_command == 7 {
                 map_value(params, 3).ok_or(ErrorStatus::MissingParameter)?;
             }
-            validate_pin_uv_protocol(Some(protocol))?;
         }
+        validate_pin_uv_protocol(Some(protocol))?;
         if self.tpm_path.is_some() {
             self.reload_credentials()?;
         }
-        let permission_rp_id = match sub_command {
-            1 | 2 => None,
-            4 => {
-                validate_enumerate_credentials_params(params)?;
-                None
-            }
-            6 => self.credential_rp_id_for_params(params, false)?,
-            7 => self.credential_rp_id_for_params(params, true)?,
-            _ => unreachable!("continuation commands returned above"),
+        let permission_rp_id = if matches!(sub_command, 6 | 7) {
+            // Only a resolved credential can authorize an RP-scoped edit.
+            // The edit itself checks the descriptor and user after authorization.
+            self.credential_rp_id_for_params(params)
+        } else {
+            None
         };
         let mut message = vec![sub_command as u8];
         if let Some(params) = encoded_map_value(body, 2)? {
@@ -1257,7 +1287,11 @@ impl Authenticator {
         params: Option<&[(Value, Value)]>,
     ) -> Result<Vec<u8>, ErrorStatus> {
         let params = params.ok_or(ErrorStatus::MissingParameter)?;
-        let rp_hash = map_bytes(params, 1).ok_or(ErrorStatus::MissingParameter)?;
+        let rp_hash = map_value(params, 1).ok_or(ErrorStatus::MissingParameter)?;
+        let rp_hash = rp_hash
+            .as_bytes()
+            .ok_or(ErrorStatus::CborUnexpectedType)?
+            .as_slice();
         if rp_hash.len() != 32 {
             return Err(ErrorStatus::InvalidParameter);
         }
@@ -1308,20 +1342,12 @@ impl Authenticator {
         ))
     }
 
-    fn credential_rp_id_for_params(
-        &self,
-        params: Option<&[(Value, Value)]>,
-        require_user: bool,
-    ) -> Result<Option<String>, ErrorStatus> {
-        let id = management_credential_id(params)?;
-        if require_user {
-            validate_management_user(params)?;
-        }
-        Ok(self
-            .credentials
+    fn credential_rp_id_for_params(&self, params: Option<&[(Value, Value)]>) -> Option<String> {
+        let id = management_credential_id(params).ok()?;
+        self.credentials
             .iter()
             .find(|credential| credential.discoverable && credential.id == id)
-            .map(|credential| credential.rp_id.clone()))
+            .map(|credential| credential.rp_id.clone())
     }
 
     fn validate_management_continuation(
@@ -1415,10 +1441,10 @@ impl Authenticator {
         verify_pin_uv_auth_param_protocol(protocol, &hmac_key, pin_uv_auth_param, new_pin_enc)?;
         Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
         let new_pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
-        validate_new_pin(&new_pin)?;
+        let length = validate_new_pin(&new_pin)?;
 
         if self.nv.is_some() {
-            return self.set_nv_pin(&new_pin);
+            return self.set_nv_pin(&new_pin, length);
         }
         let mut pin_salt = vec![0u8; 32];
         fill_random(&mut pin_salt);
@@ -1427,6 +1453,7 @@ impl Authenticator {
         let state = ClientPinState {
             pin_salt,
             pin_verifier,
+            pin_code_point_length: Some(length),
             retries: PIN_RETRIES,
         };
         self.persist_client_pin(&state)?;
@@ -1451,21 +1478,24 @@ impl Authenticator {
         verify_pin_uv_auth_param_protocol(protocol, &hmac_key, pin_uv_auth_param, &auth_message)?;
         if self.nv.is_some() {
             self.verify_nv_pin(
+                protocol,
                 || decrypt_pin_hash(protocol, &aes_key, pin_hash_enc),
                 || {
                     Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
                     let pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
-                    validate_new_pin(&pin)?;
-                    Ok(Some(nv::pin_hash(&pin)))
+                    let length = validate_new_pin(&pin)?;
+                    Ok(Some((nv::pin_hash(&pin), length)))
                 },
             )?;
-            self.cancel_pending();
+            self.clear_pending_authority();
             return Ok(encode_empty_response());
         }
-        self.authenticate_pin_attempt(|| decrypt_pin_hash(protocol, &aes_key, pin_hash_enc))?;
+        self.authenticate_pin_attempt(protocol, || {
+            decrypt_pin_hash(protocol, &aes_key, pin_hash_enc)
+        })?;
         Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
         let new_pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
-        validate_new_pin(&new_pin)?;
+        let length = validate_new_pin(&new_pin)?;
 
         let mut pin_salt = vec![0u8; 32];
         fill_random(&mut pin_salt);
@@ -1475,6 +1505,7 @@ impl Authenticator {
                 let pin_hash = Sha256::digest(&new_pin);
                 pin_verifier(&pin_salt, &pin_hash[..16])
             },
+            pin_code_point_length: Some(length),
             retries: PIN_RETRIES,
         };
         self.persist_client_pin(&state)?;
@@ -1497,7 +1528,9 @@ impl Authenticator {
             validate_token_permissions(raw_permissions, rp_id.as_deref(), allow_missing_rp_id)?;
         self.check_pin_attempt()?;
         let (aes_key, _mac_key) = self.pin_uv_keys(Some(key_agreement), protocol)?;
-        self.authenticate_pin_attempt(|| decrypt_pin_hash(protocol, &aes_key, pin_hash_enc))?;
+        self.authenticate_pin_attempt(protocol, || {
+            decrypt_pin_hash(protocol, &aes_key, pin_hash_enc)
+        })?;
 
         let mut token = vec![0u8; 32];
         fill_random(&mut token);
@@ -1528,8 +1561,7 @@ impl Authenticator {
         let client_key = parse_key_agreement(client_key)?;
         let secret = self
             .key_agreement
-            .as_ref()
-            .ok_or(ErrorStatus::InvalidCommand)?
+            .get(protocol)?
             .diffie_hellman(&client_key);
         derive_pin_uv_keys(protocol, secret.raw_secret_bytes().as_slice())
             .map_err(|_| ErrorStatus::OperationDenied)
@@ -1573,16 +1605,17 @@ impl Authenticator {
         if pin_hash.len() != 16 {
             return Err(ErrorStatus::InvalidParameter);
         }
-        self.authenticate_pin_attempt(|| Ok(pin_hash.to_vec()))
+        self.authenticate_pin_attempt(2, || Ok(pin_hash.to_vec()))
     }
 
     fn authenticate_pin_attempt(
         &mut self,
+        protocol: u64,
         decrypt: impl FnOnce() -> Result<Vec<u8>, ErrorStatus>,
     ) -> Result<(), ErrorStatus> {
         self.check_pin_attempt()?;
         if self.nv.is_some() {
-            return self.verify_nv_pin(decrypt, || Ok(None));
+            return self.verify_nv_pin(protocol, decrypt, || Ok(None));
         }
         let mut updated_pin = self.client_pin.clone().expect("checked configured PIN");
         updated_pin.retries -= 1;
@@ -1602,7 +1635,7 @@ impl Authenticator {
         });
         if !matches {
             self.consecutive_pin_mismatches = self.consecutive_pin_mismatches.saturating_add(1);
-            self.key_agreement = Some(EphemeralSecret::generate());
+            self.key_agreement.regenerate(protocol)?;
             return Err(if updated_pin.retries == 0 {
                 ErrorStatus::PinBlocked
             } else if self.consecutive_pin_mismatches >= 3 {
@@ -1628,6 +1661,7 @@ impl Authenticator {
             &store::StoredClientPinState {
                 pin_salt: state.pin_salt.clone(),
                 pin_verifier: state.pin_verifier.clone(),
+                pin_code_point_length: state.pin_code_point_length,
                 retries: state.retries,
                 integrity_mac: None,
             },
@@ -1819,53 +1853,40 @@ impl Authenticator {
         }
         validate_pin_uv_protocol(protocol)?;
         let auth_param = auth_param.ok_or(ErrorStatus::MissingParameter)?;
-        let Some(token) = self
+        let token = self
             .pin_uv_auth_token
-            .as_ref()
-            .filter(|token| {
-                token.issued_at.elapsed() <= Duration::from_secs(600)
-                    && (token.first_used_at.is_some()
-                        || token.issued_at.elapsed() <= Duration::from_secs(30))
-            })
-            .cloned()
-        else {
-            self.pin_uv_auth_token = None;
-            return Err(ErrorStatus::PinAuthInvalid);
-        };
-        if token.protocol != u64::try_from(protocol.unwrap_or_default()).unwrap_or_default()
-            || !token.permissions.contains(permission)
-            || token
-                .rp_id
-                .as_deref()
-                .is_some_and(|token_rp_id| Some(token_rp_id) != rp_id)
+            .as_mut()
+            .ok_or(ErrorStatus::PinAuthInvalid)?;
+        let age = token.issued_at.elapsed();
+        if age > Duration::from_secs(600)
+            || (token.first_used_at.is_none() && age > Duration::from_secs(30))
         {
             self.pin_uv_auth_token = None;
             return Err(ErrorStatus::PinAuthInvalid);
         }
-        if auth_param.len() != if token.protocol == 1 { 16 } else { 32 } {
-            self.pin_uv_auth_token = None;
+        if Some(i128::from(token.protocol)) != protocol
+            || auth_param.len() != if token.protocol == 1 { 16 } else { 32 }
+        {
             return Err(ErrorStatus::PinAuthInvalid);
         }
         let mut mac =
             HmacSha256::new_from_slice(&token.value).map_err(|_| ErrorStatus::OperationDenied)?;
         mac.update(message);
         let expected = mac.finalize().into_bytes();
-        if !constant_time_equal(&expected[..auth_param.len()], auth_param) {
-            self.pin_uv_auth_token = None;
+        if !constant_time_equal(&expected[..auth_param.len()], auth_param)
+            || !token.permissions.contains(permission)
+            || token.rp_id.as_deref().is_some_and(|id| Some(id) != rp_id)
+        {
             return Err(ErrorStatus::PinAuthInvalid);
         }
-
-        let current_token = self
-            .pin_uv_auth_token
-            .as_mut()
-            .expect("validated token remains present");
-        current_token.first_used_at.get_or_insert_with(Instant::now);
-        if current_token.rp_id.is_none()
+        // Only an authorized operation establishes first use or an RP association.
+        token.first_used_at.get_or_insert_with(Instant::now);
+        if token.rp_id.is_none()
             && permission.intersects(
                 Ctap2PermissionFlags::MAKE_CREDENTIAL | Ctap2PermissionFlags::GET_ASSERTION,
             )
         {
-            current_token.rp_id = rp_id.map(str::to_owned);
+            token.rp_id = rp_id.map(str::to_owned);
         }
         Ok(true)
     }
@@ -2294,12 +2315,13 @@ fn decrypt_pin_hash(
     Ok(decrypted)
 }
 
-fn validate_new_pin(pin: &[u8]) -> Result<(), ErrorStatus> {
+fn validate_new_pin(pin: &[u8]) -> Result<u8, ErrorStatus> {
     let pin_text = std::str::from_utf8(pin).map_err(|_| ErrorStatus::PinPolicyViolation)?;
-    if pin.len() > 63 || pin_text.chars().count() < 4 {
+    let length = pin_text.chars().count();
+    if pin.len() > 63 || length < 4 {
         return Err(ErrorStatus::PinPolicyViolation);
     }
-    Ok(())
+    Ok(length as u8)
 }
 
 fn pin_verifier(salt: &[u8], pin_hash: &[u8]) -> Vec<u8> {
@@ -2366,6 +2388,19 @@ fn validate_pub_key_cred_params(params: &[Value]) -> Result<(), ErrorStatus> {
     supported_algorithm
         .then_some(())
         .ok_or(ErrorStatus::UnsupportedAlgorithm)
+}
+
+// No built-in UV. A supplied pinUvAuthParam takes precedence over uv:true;
+// it must still authenticate successfully later.
+fn validate_uv_option(
+    options: Option<&[(Value, Value)]>,
+    pin_uv_auth_present: bool,
+) -> Result<(), ErrorStatus> {
+    if !pin_uv_auth_present && options.is_some_and(|options| map_bool(options, "uv") == Some(true))
+    {
+        return Err(ErrorStatus::InvalidOption);
+    }
+    Ok(())
 }
 
 fn validate_known_boolean_options(
@@ -2507,18 +2542,6 @@ fn credential_descriptor_list_contains(list: &[Value], credential_id: &[u8]) -> 
         };
         map_text(map, "type") == Some("public-key") && map_bytes(map, "id") == Some(credential_id)
     })
-}
-
-fn validate_enumerate_credentials_params(
-    params: Option<&[(Value, Value)]>,
-) -> Result<(), ErrorStatus> {
-    let params = params.ok_or(ErrorStatus::MissingParameter)?;
-    let rp_hash = map_value(params, 1).ok_or(ErrorStatus::MissingParameter)?;
-    let rp_hash = rp_hash.as_bytes().ok_or(ErrorStatus::InvalidCbor)?;
-    if rp_hash.len() != 32 {
-        return Err(ErrorStatus::InvalidParameter);
-    }
-    Ok(())
 }
 
 fn management_credential_id(params: Option<&[(Value, Value)]>) -> Result<&[u8], ErrorStatus> {

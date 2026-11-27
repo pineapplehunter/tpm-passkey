@@ -4,6 +4,7 @@ Legacy slot/config names below intentionally match the immutable old schema.
 The daemon, not this fixture, must perform the destructive upgrade.
 """
 import hashlib
+import hmac
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,8 +15,14 @@ SNAPSHOT = STORE.parent / 'test-pin-snapshot.sqlite'
 if sys.argv[1] == 'prepare':
     with sqlite3.connect(STORE) as current, sqlite3.connect(SNAPSHOT) as snapshot:
         current.backup(snapshot)
-        pin_columns = [row[1] for row in current.execute('PRAGMA table_info(client_pin_state)')]
-        pin = current.execute('SELECT * FROM client_pin_state').fetchone()
+        # Construct an independently authenticated *historical* record. A new
+        # PIN has a different MAC transcript and cannot be copied back as-is.
+        salt, verifier, retries = snapshot.execute('SELECT pin_salt, pin_verifier, retries FROM client_pin_state').fetchone()
+        transcript = len(salt).to_bytes(8, 'big') + salt + len(verifier).to_bytes(8, 'big') + verifier + retries.to_bytes(4, 'big')
+        mac = hmac.digest((STORE.parent / 'integrity.hmac-key').read_bytes(), transcript, 'sha256')
+        snapshot.execute('UPDATE client_pin_state SET integrity_mac = ?, pin_code_point_length = NULL', (mac,))
+        pin_columns = [row[1] for row in snapshot.execute('PRAGMA table_info(client_pin_state)') if row[1] != 'pin_code_point_length']
+        pin = snapshot.execute('SELECT ' + ','.join(pin_columns) + ' FROM client_pin_state').fetchone()
         assert pin is not None
     STORE.unlink()
     # The service is stopped and all SQLite connections have been closed.
