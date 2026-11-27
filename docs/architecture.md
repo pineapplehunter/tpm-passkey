@@ -14,6 +14,36 @@ to the worker. TPM private objects are generated and used on the original TPM;
 the store holds blobs, public keys, metadata, PCR policy packages, and per-key
 migration-authority envelopes.
 
+For both storage backends, the HID transaction deadline is 60 seconds of
+monotonic time from receipt of the first accepted initialization packet
+(CTAP 2.2 §§11.2.5.1–2). This leaves room for the normal 30-second approval
+interval plus transport and processing. Incomplete messages still time out
+after 3 seconds from that packet. Continuations, worker queueing and KEEPALIVE
+do not restart either clock. At expiry the HID loop emits `ERR_MSG_TIMEOUT`,
+releases the channel and discards any late completion, even on the same CID.
+
+The CTAP worker keeps one global continuation, not one per HID channel.
+CTAP 2.2 section 6 permits assuming an uninterrupted sequence globally;
+section 11.2.3 defines channels for routing, not separate token stores.
+As product policy, switching CBOR channels drops any GetNextAssertion or
+credential-management enumeration cursor, but not an otherwise valid token.
+On the same channel a cursor requires consecutive matching commands (sections
+6.3 and 6.8.3-4). Channel allocation, PING, inactive CANCEL, and INIT on a
+different idle channel are not CTAP commands and do not interrupt it.
+Resynchronizing its own channel clears worker state before the next CBOR.
+
+Timeout does not start another TPM worker. PING remains available; at most two
+CBOR requests can be awaiting worker completion (one abandoned request and its
+successor, for example). Further CBOR requests receive `ERR_CHANNEL_BUSY` until
+capacity returns. Before dispatch the worker checks cancellation and deadline,
+so a request that expired in its queue cannot start a ceremony or mutate the
+store. Volatile authorization/continuation state is cleared in worker order
+before the next CBOR. Once dispatch has begun, cancellation is cooperative:
+a blocked TPM call is not preempted, and a handler can still produce side
+effects (for example, persisting the counter after signing an assertion).
+Dropping the result does not undo those effects. A stalled TPM cannot service
+another CBOR request until it recovers.
+
 A process-wide credential mutation guard serializes registration against
 management configuration changes and bulk migration. Registration uses a
 nonblocking acquisition and fails closed if management already owns the guard;
@@ -57,7 +87,7 @@ and preserves the public key and authorization envelopes.
 
 ## Persistent state and destructive upgrade
 
-SQLite migrations are append-only. The redesign migration is deliberately
+SQLite migrations are append-only. The migration to the migration-key format is deliberately
 lossy: it removes old credentials and previous migration/default-policy config
 that cannot be transformed safely, while preserving the separate client PIN
 state. The credential metadata and migration config are MACed; ciphertext
@@ -67,8 +97,10 @@ simultaneous replacement of database and integrity key.
 
 The `store` layer owns SQLx persistence and integrity validation. PIN verifier
 and retry state are separate from migration-key state. Use `fido2-manage` for
-PIN management; the management CLI exposes no PIN API. CTAP reset atomically
-clears credentials and PIN state, but is separate from schema-upgrade behavior.
+PIN management; the management CLI exposes no PIN API. Reset in the default SQLite backend clears
+credentials and PIN state in a single SQLite transaction. In [NV mode](pin-nv.md),
+the worker recovers durable TPM reset intent and authenticates the selected
+SQLite generation before registering D-Bus or HID. Neither reset is a schema upgrade.
 
 ## Source map
 

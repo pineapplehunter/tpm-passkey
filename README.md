@@ -33,6 +33,10 @@ the desktop is responsible for preventing interaction while locked.
 
 ## Usage
 
+To provision a fresh TPM NV installation, see
+[the operator guide](docs/pin-nv.md#nixos-reserve-a-fresh-installation).
+Start the NV service after provisioning to serve CTAP and management from that namespace. Only this mode keeps PIN verification and retry state off the host database. It does not prevent credential rollback within a generation; real-TPM compatibility and NV endurance still need validation. The default setup below stores PIN state in SQLite.
+
 Daemon (as root; prefer the NixOS service setup below):
 
 ```sh
@@ -50,9 +54,8 @@ an administrator-selected authorization policy. Management CLI commands below ru
 as the ordinary user, without `sudo`.
 
 Both public interfaces use the system bus, at
-`io.github.pineapplehunter.TpmPasskey1`. The former management Unix socket and
-`tpm-passkey daemon` command are retired. The systemd unit remains
-`tpm-passkey.service`; state remains `/var/lib/tpm-passkey`. The migration-key redesign is a breaking database migration: it deletes stored credentials and prior migration/default-policy configuration, while preserving client PIN state.
+`io.github.pineapplehunter.TpmPasskey1`. The systemd unit is `tpm-passkey.service`; its default
+state directory is `/var/lib/tpm-passkey`.
 
 ### Desktop setup (NixOS)
 
@@ -79,8 +82,7 @@ never starts GTK, scrapes display environment variables, or connects to a user's
 session bus.
 
 The option group is toolkit-independent: `approval.package` defaults to the GTK
-agent but can select another compatible frontend. Configurations using the old
-`approvalGtk` option group must rename it to `approval`.
+agent but can select another compatible frontend.
 
 The configurable `accessGroup` (default `tpm-passkey`) gates ordinary callers.
 Members may read metadata and register an agent without a password prompt.
@@ -103,12 +105,6 @@ The root `Cargo.toml` defines the workspace and shared dependency versions. Crat
 live in `daemon/`, `approval/`, `cli/`, and `protocol/`; database migrations belong
 to `daemon/migrations/`. Plain `cargo check` and `cargo test` default to the daemon;
 use `--workspace` to include all crates.
-
-Existing state directories are **not moved automatically**. Stop the previously
-installed daemon before moving its complete state directory (database and
-supporting key files) to the new service path, preserving restrictive permissions.
-For development, `--store-dir` can point directly to an existing directory.
-Existing state uses the migration-redesign schema; older credentials are intentionally removed by the breaking migration.
 
 Management commands (run as the ordinary user):
 
@@ -151,7 +147,7 @@ Passphrase changes preserve credentials and are committed atomically. See
 Useful flags:
 
 - `--dry-run` on the daemon prints the resolved configuration without opening devices.
-- `--store-dir` selects the SQLite store and UI settings directory.
+- `--store-dir` selects the default backend's credential store.
 
 ## Features
 
@@ -161,28 +157,23 @@ Useful flags:
 
 ## Protocol Compliance
 
-The maintained CTAP 2.2 wire-format checklist and audit status are in
-[`docs/ctap2-compliance.md`](docs/ctap2-compliance.md).
+Both backends advertise `FIDO_2_1` and `FIDO_2_0`, not `FIDO_2_2`.
+See the [CTAP 2.2 checklist](docs/ctap2-compliance.md) for implemented features,
+test coverage and the unresolved PIN-storage assurance requirement.
 
 Host approval supplies user presence, not built-in user verification. FIDO
 client PINs (Protocols 2 and 1) provide PIN verification and are separate from
 the migration passphrase. Without a PIN, discoverable enrollment can use presence
-alone; after PIN setup, it requires a valid PIN token. PIN-state storage still
-needs TPM-equivalent protection before a full conformance claim is possible.
-
-## Future Work
-
-- Expand CTAP2 compatibility for additional browser request shapes.
-- Manually validate Firefox and approval UX on target Wayland desktops.
-- Further security review
+alone; after PIN setup, it requires a valid PIN token. The default SQLite PIN store lacks the protection of a TPM signing key. Opt-in NV mode
+protects PIN state against offline database access and rollback; live-host and
+physical TPM assurance are not established. Neither mode claims full conformance.
 
 ## Current Limits
 
 - Experimental only. Every commit/release may break credential compatibility.
-  Schema changes use new SQL migrations and may delete keys. In particular,
-  migration `20261029090000` deletes old credentials and old migration/default-policy
-  configuration that cannot safely be converted, while preserving client PIN
-  state. Websites will need replacement credentials registered.
+  Database upgrades can delete credentials that cannot be converted safely.
+  Review the [storage compatibility notes](docs/credentials.md#compatibility-and-persistent-state)
+  and ensure you have independent account recovery before upgrading.
 - Deleted database records are not a secure erase of old files or backups, nor
   do they revoke old registrations at websites. Remove old website credentials
   if old credential material may have been exposed. Passphrase rotation

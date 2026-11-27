@@ -1,3 +1,3 @@
 # Migration upgrade
 
-Checks that upgrading legacy storage discards old credentials and configuration, retains the PIN, and requires fresh migration setup before registration.
+Checks that the migration to the migration-key schema removes credentials and configuration that cannot be converted, retains the PIN, and requires fresh migration setup before registration.

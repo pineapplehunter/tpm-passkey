@@ -82,7 +82,7 @@ The FD contains a CBOR externally tagged `ManagementRequest`: a string for unit
 operations (for example `"show-config"`), or a one-entry map from operation name
 to its parameter map. See `protocol/src/management.rs` for exact variants.
 The reply is CBOR `ManagementResponse` (`ok`, optional `error`, optional `result`),
-at most 1 MiB. There is no legacy Unix-socket bypass.
+at most 1 MiB.
 
 Secrets must not occur in D-Bus arguments, signals, logs, errors, argv or environment
 variables. The CLI uses bounded zeroizing encoding storage; secret fields and

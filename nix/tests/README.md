@@ -18,16 +18,20 @@ only discovery and approval tests that do not enroll need no migration key.
 | `management-access` | Unprivileged callers, group/polkit policy, sealed FD validation |
 | `ctap-transport` | HID fragmentation, GetInfo, unsupported commands |
 | `ctap-credentials` | MakeCredential/GetAssertion, PIN 1/2, flags/signatures |
+| `firefox-webauthn` (x86_64-linux) | Headless Firefox localhost registration and signed allow-list assertion via UHID |
 | `credential-management` | PIN-authenticated enumeration/update/continuation |
-| `pin-management` | libfido2 PIN setup/change/storage/deletion |
+| `pin-management` | fido2-manage (bundled fido2-token2) PIN setup/change/storage/deletion |
 | `factory-reset` | Credential invalidation and fresh PIN setup after reset |
+| `nv-provision` | Explicit provisioning; no fallback or automatic repair on missing or incompatible state |
+| `nv-serving` | CTAP and management over the authenticated NV namespace, including reboot and reset |
+| `nv-token` (x86_64-linux) | NV permissioned tokens over HID, protocols 1 and 2; scope, consumption and invalidation; stock libfido2 RP listing and credential count |
 | `state-integrity` | Corrupt state, fail-closed loading, backup repair |
 | `approval-cancel` | Dialog cancellation and worker restart |
 | `approval-lifecycle` | Fresh decisions and missing helper behavior |
 | `gtk-approval` | Real unprivileged GTK dialog and Escape denial on headless X11 |
 | `migration-rebind` | swtpm PolicyAuthorize baseline, passphrase rotation, disable/enable/rebind through serialized management |
 | `migration-reboot` | Persist a passkey and migration authority through reboot, then rebind changed PCR state |
-| `migration-upgrade` | Destructive legacy-format upgrade, exact PIN retention, mandatory fresh setup |
+| `migration-upgrade` | Destructive migration to the migration-key schema, exact PIN retention, mandatory fresh setup |
 | `signing-sessions` | Repeated policy signing without TPM handle exhaustion |
 
 

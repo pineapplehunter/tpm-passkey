@@ -15,8 +15,9 @@ limitations, not guarantees against a privileged live system adversary.
   impersonate or compromise it.
 - **TPM:** generates and uses non-exportable P-256 credential keys on the
   original TPM.
-- **Store:** one SQLite namespace, local integrity-key file, TPM blobs, PIN
-  state, PCR policies, and migration-key envelopes.
+- **Store:** the default SQLite store uses a local integrity key. An explicitly
+  provisioned NV installation uses a TPM-authenticated SQLite namespace and
+  keeps PIN state and the credential reset generation in TPM NV.
 
 One daemon/store serves one user. The daemon cannot identify the sender of UHID
 requests, and does not isolate credentials by user or login session. Do not use
@@ -70,11 +71,31 @@ not secure erasure of free pages, WAL files, backups, or SSD blocks.
 Credential private keys are TPM-generated and their private blobs are bound to
 the original TPM hierarchy. Non-extractability does not mean a privileged
 attacker cannot cause the TPM to use a key. The client PIN is distinct from the
-migration passphrase and is managed with `fido2-manage`. PIN verifier and retry
-state currently live in SQLite with a local MAC and PBKDF2; this is weaker than
+migration passphrase and is managed with `fido2-manage`. In the default SQLite backend, PIN verifier and retry
+state live in SQLite with a local MAC and PBKDF2; this is weaker than
 TPM-backed PIN storage, permits rollback/offline guessing, and remains a
 conformance/security limitation. Invalid PIN state fails closed rather than
 silently disabling PIN enforcement.
+
+In [NV mode](pin-nv.md), copying or restoring the host database cannot reveal
+an offline PIN verifier, undo a PIN replacement, or replenish retries. The
+TPM charges attempts durably, but the daemon performs the comparison in host
+memory. This is not a claim against live root, access to the owner hierarchy,
+or rollback of a software TPM itself.
+
+In both modes, replacing a PIN/UV auth token invalidates its prior authority.
+Assertion and credential-management cursors identify an issuance without
+retaining the reusable token bytes. Separately, the daemon zeroizes the active
+token buffer on drop and the buffers used to decrypt PINs and PIN hashes on
+scope exit. This is best-effort software hardening, not protection against
+live memory access or a guarantee that no other plaintext copies exist.
+
+Unlike a signing key, `hmac-secret` material is protected by the TPM at rest,
+not throughout use. After approval the TPM unseals both 32-byte credential
+randoms into daemon memory. The daemon uses the half selected by the assertion's
+UV flag and returns only the encrypted HMAC output. The local credential MAC
+covers the sealed companion; it does not protect plaintext from a compromised
+daemon or detect replay of an entire valid store.
 
 ## Management and secrets
 
