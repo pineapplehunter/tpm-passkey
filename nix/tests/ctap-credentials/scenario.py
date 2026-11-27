@@ -70,7 +70,7 @@ def hmac_assertions(ctap, rp_id, keys, protocol, two_salts=False, verified=False
     return digests
 
 
-def register(ctap, rp_id, user_id, client_pin=None, uv_token=None, level=None, exclude=None):
+def register(ctap, rp_id, user_id, client_pin=None, uv_token=None, level=None, exclude=None, rk=True):
     client_data_hash = challenge(f"register-{user_id}")
     pin_uv_param = None
     pin_uv_protocol = None
@@ -89,7 +89,7 @@ def register(ctap, rp_id, user_id, client_pin=None, uv_token=None, level=None, e
         [{"type": "public-key", "alg": -7}],
         extensions={"credProps": True} if level is None else {"credProtect": level, "hmac-secret": True},
         exclude_list=exclude,
-        options={"rk": True, "up": True, "uv": False},
+        options={"rk": rk, "up": True, "uv": False},
         pin_uv_param=pin_uv_param,
         pin_uv_protocol=pin_uv_protocol,
     )
@@ -150,6 +150,23 @@ def main():
         CtapError.ERR.INVALID_OPTION,
         lambda: ctap.get_assertion(rp_id, challenge("unsupported-uv"), options={"uv": True}),
     )
+
+    # Only the discoverable credential occupies the same-account replacement slot.
+    mixed_rp = "mixed.example.test"
+    earlier, old_resident, resident, later = [
+        register(ctap, mixed_rp, "same-user", rk=rk).auth_data.credential_data
+        for rk in (False, True, True, False)
+    ]
+    data = challenge("mixed-assertion")
+    def explicit(cred):
+        return ctap.get_assertion(mixed_rp, data, allow_list=[{"type": "public-key", "id": cred.credential_id}])
+
+    expect_ctap_error(CtapError.ERR.NO_CREDENTIALS, lambda: explicit(old_resident))
+    [discovered] = ctap.get_assertions(mixed_rp, data)
+    assert discovered.credential["id"] == resident.credential_id
+    discovered.verify(data, resident.public_key)
+    for cred in (earlier, later):
+        explicit(cred).verify(data, cred.public_key)
 
     # With no protection configured, rk=true is permitted but never claims UV.
     first = register(ctap, rp_id, "resident-user-1")

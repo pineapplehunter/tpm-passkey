@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn exhausted_counter_does_not_mark_nv_credential_used() -> Result<()> {
+    let mut state = Contents::default();
+    let id = vec![1];
+    state.credentials.push(crate::store::tests::test_credential(
+        id.clone(),
+        "example.com",
+        u32::MAX - 1,
+    ));
+    state.sync_listing("created")?;
+    state.record_assertion(&id, u32::MAX - 1)?;
+    state.sync_listing("last success")?;
+    assert!(state.record_assertion(&id, u32::MAX).is_err());
+    state.sync_listing("after refusal")?;
+    assert_eq!(state.credentials[0].sign_count, u32::MAX);
+    assert_eq!(
+        state
+            .summary(&state.credentials[0])?
+            .last_used_at
+            .as_deref(),
+        Some("last success")
+    );
+    Ok(())
+}
+
+#[test]
 fn namespace_mac_covers_generation_and_payload_before_read_or_sql_cleanup() -> Result<()> {
     let mut random = [0; 16];
     getrandom::fill(&mut random)?;

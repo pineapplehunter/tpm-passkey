@@ -196,13 +196,9 @@ impl Authenticator {
             return store::update_ctap2_sign_count_in_dir(&self.store_dir, id, sign_count);
         }
         self.update_nv(|c| {
-            let previous = c
-                .credentials
-                .iter()
-                .find(|cred| cred.id == id)
-                .ok_or_else(|| eyre!("missing credential"))?
-                .sign_count;
-            ensure!(previous.saturating_add(1) == sign_count, "counter changed");
+            let previous = sign_count
+                .checked_sub(1)
+                .ok_or_else(|| eyre!("invalid assertion count"))?;
             c.record_assertion(id, previous)
         })
         .map_err(|_| eyre!("NV counter commit failed"))

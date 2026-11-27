@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE credential_metadata SET sign_count = ?1, updated_at = CURRENT_TIMESTAMP, last_used_at = CURRENT_TIMESTAMP WHERE credential_id = ?2 AND sign_count + 1 = ?1 AND ?1 > 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "83db0e9357159f144a5910f5e501f3c9bccf65f5c29c609d13aadbad5005baa9"
+}

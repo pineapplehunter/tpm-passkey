@@ -63,8 +63,7 @@ struct Listing {
 }
 
 impl Contents {
-    /// Commit a successful assertion including last-used time even when the
-    /// CTAP counter has saturated. Use the pre-sign count as a precondition.
+    /// Commit a successful assertion using the pre-sign count as a precondition.
     pub fn record_assertion(&mut self, id: &[u8], expected: u32) -> Result<()> {
         let c = self
             .credentials
@@ -72,11 +71,14 @@ impl Contents {
             .find(|c| c.id == id)
             .ok_or(ManagementError::NotFound)?;
         ensure!(c.sign_count == expected, "assertion counter changed");
+        let next = expected
+            .checked_add(1)
+            .ok_or_else(|| eyre!("assertion counter exhausted"))?;
         self.listing
             .get_mut(id)
             .ok_or(ManagementError::Integrity)?
             .used = true;
-        c.sign_count = expected.saturating_add(1);
+        c.sign_count = next;
         Ok(())
     }
 

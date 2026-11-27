@@ -1872,6 +1872,56 @@ fn unsupported_policy_version_rejects_assertion() {
 }
 
 #[test]
+fn assertion_counter_exhaustion_does_not_release_a_signature_or_change_records() {
+    let mut auth = authenticator_with_credentials(
+        "example.com",
+        vec![
+            test_credential(vec![1], "example.com", u32::MAX - 1),
+            test_credential(vec![2], "example.com", 0),
+        ],
+    );
+    let ga = ctap_request(
+        Ctap2Command::GetAssertion,
+        cbor!({1 => "example.com", 2 => bytes([0; 32])}).unwrap(),
+    );
+    let next = [Ctap2Command::GetNextAssertion.into()];
+    let targeted = ctap_request(Ctap2Command::GetAssertion,
+        cbor!({1 => "example.com", 2 => bytes([0; 32]), 3 => [{"type" => "public-key", "id" => bytes([1])}]}).unwrap());
+    let assert_count = |response: Vec<u8>, expected: u32| {
+        let map = response_map(&response);
+        assert_eq!(
+            &map_bytes(&map, 2).unwrap()[33..37],
+            &expected.to_be_bytes()
+        );
+        assert!(!map_bytes(&map, 3).unwrap().is_empty());
+    };
+    // Discovery is newest first: the older credential issues MAX via GNA.
+    assert_count(auth.handle_cbor(&ga), 1);
+    assert_count(auth.handle_cbor(&next), u32::MAX);
+    assert_count(auth.handle_cbor(&ga), 2);
+    let dir = auth.store_dir.clone();
+    let snapshot = || {
+        (
+            store::load_ctap2_credentials_from_dir(&dir).unwrap(),
+            store::load_credential_summaries_from_dir(&dir).unwrap(),
+        )
+    };
+    let before = snapshot();
+    for request in [&next[..], &targeted] {
+        // The entire response is the status byte: no authData or signature.
+        assert_eq!(
+            auth.handle_cbor(request),
+            error_response(ErrorStatus::OperationDenied)
+        );
+        assert_eq!(auth.credentials[0].sign_count, u32::MAX);
+        assert_eq!(auth.credentials[1].sign_count, 2);
+        assert_eq!(snapshot(), before);
+    }
+    assert_count(auth.handle_cbor(&ga), 3);
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
 fn assertion_enumeration_advances_only_after_counter_persistence() {
     let mut authenticator = authenticator_with_credentials(
         "example.com",

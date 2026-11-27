@@ -819,14 +819,14 @@ impl Authenticator {
             self.consume_pin_uv_auth_token_after_user_presence();
         }
 
+        let sign_count = next_sign_count(self.credentials[credential_index].sign_count)?;
         let prepared = hmac_input
             .map(|input| hmac_secret::prepare(self, input, user_presence))
             .transpose()?;
         let extensions =
             self.assertion_extensions(credential_index, prepared.as_ref(), user_verified)?;
-        let (auth_data, user, credential_id, key, policy, authority, rp_log, sign_count) = {
+        let (auth_data, user, credential_id, key, policy, authority, rp_log) = {
             let credential = &self.credentials[credential_index];
-            let sign_count = credential.sign_count.saturating_add(1);
             let auth_data = make_auth_data(
                 &credential.rp_id,
                 (if user_presence { 0x01 } else { 0 }) | (if user_verified { 0x04 } else { 0 }),
@@ -849,7 +849,6 @@ impl Authenticator {
                 credential.policy.clone(),
                 credential.migration_authority.clone(),
                 credential.rp_id.clone(),
-                sign_count,
             )
         };
 
@@ -1001,13 +1000,13 @@ impl Authenticator {
             self.pending_assertion = None;
             return Err(ErrorStatus::NotAllowed);
         }
+        let sign_count = next_sign_count(credential.sign_count)?;
         let extensions = self.assertion_extensions(
             credential_index,
             pending.hmac_secret.as_ref(),
             pending.user_verified,
         )?;
         let credential = &self.credentials[credential_index];
-        let sign_count = credential.sign_count.saturating_add(1);
         let auth_data = make_auth_data(
             &credential.rp_id,
             (if pending.user_presence { 0x01 } else { 0 })
@@ -2540,6 +2539,10 @@ fn validate_client_data_hash(client_data_hash: &[u8]) -> Result<(), ErrorStatus>
     }
 
     Ok(())
+}
+
+fn next_sign_count(previous: u32) -> Result<u32, ErrorStatus> {
+    previous.checked_add(1).ok_or(ErrorStatus::OperationDenied)
 }
 
 fn matching_credential_indexes(

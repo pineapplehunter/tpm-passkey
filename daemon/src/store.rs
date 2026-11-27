@@ -838,7 +838,7 @@ async fn update_ctap2_sign_count_async(
     let result = sqlx::query!(
         "UPDATE credential_metadata \
          SET sign_count = ?1, updated_at = CURRENT_TIMESTAMP, last_used_at = CURRENT_TIMESTAMP \
-         WHERE credential_id = ?2",
+         WHERE credential_id = ?2 AND sign_count + 1 = ?1 AND ?1 > 0",
         i64::from(sign_count),
         credential_id,
     )
@@ -1669,7 +1669,8 @@ mod tests {
             .registered_at
             .clone();
 
-        update_ctap2_sign_count_in_dir(&dir, &first.id, 42).expect("update sign count");
+        assert!(update_ctap2_sign_count_in_dir(&dir, &first.id, 42).is_err());
+        update_ctap2_sign_count_in_dir(&dir, &first.id, 2).expect("update sign count");
 
         let loaded = load_ctap2_credentials_from_dir(&dir).expect("load credentials");
         let loaded_first = loaded
@@ -1681,7 +1682,7 @@ mod tests {
             .find(|credential| credential.id == second.id)
             .expect("second credential");
 
-        assert_eq!(loaded_first.sign_count, 42);
+        assert_eq!(loaded_first.sign_count, 2);
         assert_eq!(loaded_second.sign_count, 2);
 
         let used_summaries = load_credential_summaries_from_dir(&dir).expect("load used summaries");
@@ -1970,7 +1971,11 @@ mod tests {
         assert!(!StoredPcrPolicy::is_version_supported(99));
     }
 
-    fn test_credential(id: Vec<u8>, rp_id: &str, sign_count: u32) -> StoredCtap2Credential {
+    pub(super) fn test_credential(
+        id: Vec<u8>,
+        rp_id: &str,
+        sign_count: u32,
+    ) -> StoredCtap2Credential {
         StoredCtap2Credential {
             id,
             rp_id: rp_id.to_owned(),
