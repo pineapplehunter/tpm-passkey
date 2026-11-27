@@ -119,6 +119,18 @@ struct ClientPinState {
     retries: u32,
 }
 
+impl ClientPinState {
+    fn stored(&self) -> store::StoredClientPinState {
+        store::StoredClientPinState {
+            pin_salt: self.pin_salt.clone(),
+            pin_verifier: self.pin_verifier.clone(),
+            pin_code_point_length: self.pin_code_point_length,
+            retries: self.retries,
+            integrity_mac: None,
+        }
+    }
+}
+
 struct PinUvAuthToken {
     protocol: u64,
     value: Zeroizing<Vec<u8>>,
@@ -1499,8 +1511,7 @@ impl Authenticator {
             pin_code_point_length: Some(length),
             retries: PIN_RETRIES,
         };
-        self.persist_client_pin(&state)?;
-        self.client_pin = Some(state);
+        self.transition_client_pin(state)?;
         Ok(encode_empty_response())
     }
 
@@ -1549,8 +1560,7 @@ impl Authenticator {
             pin_code_point_length: Some(length),
             retries: PIN_RETRIES,
         };
-        self.persist_client_pin(&state)?;
-        self.client_pin = Some(state);
+        self.transition_client_pin(state)?;
         self.clear_pending_authority();
         Ok(encode_empty_response())
     }
@@ -1648,11 +1658,7 @@ impl Authenticator {
         updated_pin.retries -= 1;
         // Persist the charge before decryption/verification. If persistence is
         // uncertain, latch the running instance closed, without restoring retries.
-        self.client_pin = Some(updated_pin.clone());
-        if let Err(error) = self.persist_client_pin(&updated_pin) {
-            self.client_pin_load_failed = true;
-            return Err(error);
-        }
+        self.transition_client_pin(updated_pin.clone())?;
         let matches = decrypt().is_ok_and(|pin_hash| {
             pin_hash.len() == 16
                 && constant_time_equal(
@@ -1673,30 +1679,26 @@ impl Authenticator {
         }
 
         updated_pin.retries = PIN_RETRIES;
-        if let Err(error) = self.persist_client_pin(&updated_pin) {
-            self.client_pin_load_failed = true;
-            return Err(error);
-        }
-        self.client_pin = Some(updated_pin);
+        self.transition_client_pin(updated_pin)?;
         self.consecutive_pin_mismatches = 0;
         Ok(())
     }
 
-    fn persist_client_pin(&self, state: &ClientPinState) -> Result<(), ErrorStatus> {
-        store::save_client_pin_state_to_dir(
-            &self.store_dir,
-            &store::StoredClientPinState {
-                pin_salt: state.pin_salt.clone(),
-                pin_verifier: state.pin_verifier.clone(),
-                pin_code_point_length: state.pin_code_point_length,
-                retries: state.retries,
-                integrity_mac: None,
-            },
-        )
-        .map_err(|error| {
+    fn transition_client_pin(&mut self, next: ClientPinState) -> Result<(), ErrorStatus> {
+        if self.client_pin_load_failed {
+            return Err(ErrorStatus::OperationDenied);
+        }
+        let expected = self.client_pin.as_ref().map(ClientPinState::stored);
+        if let Err(error) =
+            store::transition_client_pin_state(&self.store_dir, expected.as_ref(), &next.stored())
+        {
             log::warn!("failed to persist clientPIN state: {error:?}");
-            ErrorStatus::OperationDenied
-        })
+            self.client_pin_load_failed = true;
+            self.clear_pending_authority();
+            return Err(ErrorStatus::OperationDenied);
+        }
+        self.client_pin = Some(next);
+        Ok(())
     }
 
     fn credential_write_error(error: color_eyre::Report) -> ErrorStatus {

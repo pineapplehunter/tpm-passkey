@@ -2707,14 +2707,13 @@ fn pin_attempt_fixture(protocol: u64) -> (Authenticator, Value, [u8; 32], [u8; 3
     let mut auth = Authenticator::new(test_store_dir("pin-attempt-order"), None);
     let salt = vec![0x31; 32];
     let hash = Sha256::digest(b"1234");
-    auth.client_pin = Some(ClientPinState {
+    auth.transition_client_pin(ClientPinState {
         pin_code_point_length: None,
         pin_verifier: pin_verifier(&salt, &hash[..16]),
         pin_salt: salt,
         retries: PIN_RETRIES,
-    });
-    auth.persist_client_pin(auth.client_pin.as_ref().unwrap())
-        .unwrap();
+    })
+    .unwrap();
     let (key, aes, hmac) = platform_pin_keys(&mut auth, protocol);
     (auth, key, aes, hmac)
 }
@@ -2854,6 +2853,89 @@ fn client_pin_malformed_hashes_charge_retries_and_regenerate_for_all_pin_operati
 }
 
 #[test]
+fn failed_set_pin_latches_even_an_initially_unconfigured_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stale = Authenticator::new(dir.path().into(), None);
+    let mut owner = Authenticator::new(dir.path().into(), None);
+    for (auth, pin, expected) in [
+        (&mut owner, b"1234", Ok(encode_empty_response())),
+        (&mut stale, b"5678", Err(ErrorStatus::OperationDenied)),
+    ] {
+        let (key, aes, hmac) = platform_pin_keys(auth, 2);
+        let mut padded = [0; 64];
+        padded[..4].copy_from_slice(pin);
+        let encrypted = encrypt_aes_protocol(2, &aes, &padded).unwrap();
+        assert_eq!(
+            auth.set_pin(
+                2,
+                key.as_map().map(Vec::as_slice),
+                &encrypted,
+                &pin_auth_param(&hmac, &encrypted)
+            ),
+            expected
+        );
+    }
+    assert!(stale.client_pin_load_failed);
+    assert!(stale.client_pin.is_none());
+    for command in [
+        Ctap2Command::MakeCredential,
+        Ctap2Command::GetAssertion,
+        Ctap2Command::ClientPin,
+    ] {
+        assert_eq!(
+            stale.handle_cbor(&[command.into()]),
+            error_response(ErrorStatus::IntegrityFailure)
+        );
+    }
+    let info = stale.handle_cbor(&[Ctap2Command::GetInfo.into()]);
+    assert_eq!(
+        map_bool(
+            map_map(&decode_map(&info[1..]).unwrap(), 4).unwrap(),
+            "clientPin"
+        ),
+        Some(true)
+    );
+    let mut restarted = Authenticator::new(dir.path().into(), None);
+    assert_eq!(
+        restarted.authenticate_pin(&Sha256::digest(b"1234")[..16]),
+        Ok(())
+    );
+}
+
+#[test]
+fn failed_final_pin_change_discards_token_and_preserves_saved_pin() {
+    let (mut auth, key, aes, hmac) = pin_attempt_fixture(2);
+    let key = key.as_map().map(Vec::as_slice);
+    let hash = Sha256::digest(b"1234");
+    let old = encrypt_aes_protocol(2, &aes, &hash[..16]).unwrap();
+    auth.get_pin_uv_auth_token(2, key, &old, 4, None, false)
+        .unwrap();
+    assert!(auth.pin_uv_auth_token.is_some());
+    let mut padded = [0; 64];
+    padded[..4].copy_from_slice(b"5678");
+    let new = encrypt_aes_protocol(2, &aes, &padded).unwrap();
+    let mac = pin_auth_param(&hmac, &[new.as_slice(), old.as_slice()].concat());
+
+    // Allow retry charge and restoration, but reject the replacement PIN.
+    let path = store::credentials_database_path_in_dir(&auth.store_dir);
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+        let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        sqlx::query("CREATE TRIGGER fail_change BEFORE UPDATE ON client_pin_state WHEN NEW.pin_salt != OLD.pin_salt BEGIN SELECT RAISE(ABORT, 'test write failure'); END")
+            .execute(&db).await.unwrap();
+        db.close().await;
+    });
+    assert_eq!(
+        auth.change_pin(2, key, &new, &old, &mac),
+        Err(ErrorStatus::OperationDenied)
+    );
+    assert!(auth.client_pin_load_failed);
+    assert!(auth.pin_uv_auth_token.is_none());
+    let mut restarted = Authenticator::new(auth.store_dir.clone(), None);
+    assert_eq!(restarted.authenticate_pin(&hash[..16]), Ok(()));
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
 fn client_pin_blocked_status_precedes_key_mac_and_ciphertext_errors() {
     for blocked in [ErrorStatus::PinBlocked, ErrorStatus::PinAuthBlocked] {
         let (mut auth, _, _, _) = pin_attempt_fixture(2);
@@ -2885,7 +2967,11 @@ fn client_pin_blocked_status_precedes_key_mac_and_ciphertext_errors() {
 fn client_pin_attempt_is_persisted_before_decryption_and_success_restores_retries() {
     let (mut auth, _, _, _) = pin_attempt_fixture(2);
     let dir = auth.store_dir.clone();
-    auth.client_pin.as_mut().unwrap().retries = 1;
+    auth.transition_client_pin(ClientPinState {
+        retries: 1,
+        ..auth.client_pin.clone().unwrap()
+    })
+    .unwrap();
     let correct = Sha256::digest(b"1234");
     assert_eq!(
         auth.authenticate_pin_attempt(2, || {
@@ -2942,7 +3028,11 @@ fn client_pin_new_pin_framing_statuses() {
                 let mut message = ciphertext.clone();
                 if subcommand == 4 {
                     message.extend_from_slice(&hash);
-                    auth.client_pin.as_mut().unwrap().retries = 6;
+                    auth.transition_client_pin(ClientPinState {
+                        retries: 6,
+                        ..auth.client_pin.clone().unwrap()
+                    })
+                    .unwrap();
                 }
                 for bad_mac in [true, false] {
                     let mut mac = protocol_pin_mac(protocol, &hmac, &message);
@@ -2998,8 +3088,12 @@ fn client_pin_change_checks_mac_then_old_pin_before_new_pin_ciphertext() {
         let mut message = malformed.to_vec();
         message.extend_from_slice(&correct);
         let mac = protocol_pin_mac(protocol, &hmac, &message);
-        auth.client_pin.as_mut().unwrap().retries = 6;
-        auth.client_pin.as_mut().unwrap().pin_code_point_length = Some(4);
+        auth.transition_client_pin(ClientPinState {
+            retries: 6,
+            pin_code_point_length: Some(4),
+            ..auth.client_pin.clone().unwrap()
+        })
+        .unwrap();
         assert_eq!(
             auth.change_pin(protocol, Some(key), &malformed, &correct, &mac),
             Err(ErrorStatus::PinAuthInvalid)

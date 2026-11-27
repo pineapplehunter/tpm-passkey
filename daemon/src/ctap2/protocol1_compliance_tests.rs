@@ -76,10 +76,12 @@ fn protocol_one_independent_sha256_and_cbc_vectors() {
 
 #[test]
 fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
-    let dir = std::env::temp_dir().join(format!("ctap-proto1-{}", std::process::id()));
+    // The configured directory is a filesystem path, not a SQLite URL.
+    let dir = std::env::temp_dir().join(format!("ctap-proto1-{}-%41?pin", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut auth = Authenticator::new(dir.clone(), None);
     exercise_client_pin(&mut auth);
+    assert!(store::credentials_database_path_in_dir(&dir).is_file());
     drop(auth);
     let restarted = Authenticator::new(dir.clone(), None);
     assert_eq!(restarted.client_pin.unwrap().pin_code_point_length, Some(5));

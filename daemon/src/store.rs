@@ -2,8 +2,8 @@ use std::{
     collections::HashMap,
     fs,
     future::Future,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    str::FromStr,
     sync::{Mutex, MutexGuard},
 };
 
@@ -328,11 +328,51 @@ pub fn load_client_pin_state_from_dir(
     block_on_store(load_client_pin_state_async(dir.as_ref()))
 }
 
-pub fn save_client_pin_state_to_dir(
-    dir: impl AsRef<Path>,
-    state: &StoredClientPinState,
+pub fn transition_client_pin_state(
+    dir: &Path,
+    expected: Option<&StoredClientPinState>,
+    next: &StoredClientPinState,
 ) -> Result<()> {
-    block_on_store(save_client_pin_state_async(dir.as_ref(), state))
+    block_on_store(async {
+        let (mut tx, key) = if expected.is_some() {
+            let pool = open_existing_database(dir)
+                .await?
+                .ok_or_else(|| eyre!("missing configured clientPIN database"))?;
+            let tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            (tx, read_hmac_key(dir)?)
+        } else {
+            begin_integrity_write(&open_database(dir).await?, dir).await?
+        };
+
+        match (expected, read_client_pin_row(&mut tx).await?) {
+            (None, None) => (),
+            (Some(prior), Some(row)) => {
+                verify_client_pin_mac(&key, &row)?;
+                if prior.pin_salt != row.pin_salt
+                    || prior.pin_verifier != row.pin_verifier
+                    || prior.pin_code_point_length != row.pin_code_point_length
+                    || prior.retries != row.retries
+                {
+                    return Err(eyre!("configured clientPIN state changed"));
+                }
+            }
+            _ => return Err(eyre!("unexpected clientPIN configuration")),
+        }
+        write_client_pin_row(&mut tx, &key, next).await?;
+        tx.commit().await?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+fn save_client_pin_state_to_dir(dir: impl AsRef<Path>, state: &StoredClientPinState) -> Result<()> {
+    let dir = dir.as_ref();
+    block_on_store(async {
+        let (mut tx, key) = begin_integrity_write(&open_database(dir).await?, dir).await?;
+        write_client_pin_row(&mut tx, &key, state).await?;
+        tx.commit().await?;
+        Ok(())
+    })
 }
 
 pub fn delete_client_pin_state_from_dir(dir: impl AsRef<Path>) -> Result<()> {
@@ -483,14 +523,13 @@ async fn save_migration_setup_async(
     update_default: bool,
 ) -> Result<()> {
     let pool = open_database(dir).await?;
-    let hmac_key = load_or_generate_hmac_key(dir)?;
+    let (mut tx, hmac_key) = begin_integrity_write(&pool, dir).await?;
     let stored = AuthenticatedMigrationConfig {
         config: config.clone(),
         mac: migration_config_mac(&hmac_key, config)?,
     };
     let mut bytes = Vec::new();
     ciborium::into_writer(&stored, &mut bytes).wrap_err("encoding migration key configuration")?;
-    let mut tx = pool.begin().await?;
     if update_default {
         let exists: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM daemon_config WHERE key = 'migration_encryption'",
@@ -536,13 +575,10 @@ fn migration_config_mac(key: &[u8; 32], config: &MigrationConfig) -> Result<Vec<
 /// Rotate all encrypted authorization values and their unlock configuration
 /// together. A missing slot or failed write rolls back the entire change.
 async fn load_credential_summaries_async(dir: &Path) -> Result<Vec<StoredCredentialSummary>> {
-    nv_namespace::reject_marked_directory(dir)?;
-    let database_path = credentials_database_path_in_dir(dir);
-    if !database_path.exists() {
+    let Some(pool) = open_existing_database(dir).await? else {
         return Ok(Vec::new());
-    }
-
-    let pool = open_database(dir).await?;
+    };
+    let database_path = credentials_database_path_in_dir(dir);
     let rows = sqlx::query!(
         "SELECT m.local_id, m.credential_id, m.rp_id, m.user_name, m.created_at, m.last_used_at, \
                 p.policy_selection \
@@ -575,13 +611,10 @@ async fn load_credential_summaries_async(dir: &Path) -> Result<Vec<StoredCredent
 }
 
 async fn load_ctap2_credentials_async(dir: &Path) -> Result<(Vec<StoredCtap2Credential>, i64)> {
-    nv_namespace::reject_marked_directory(dir)?;
-    let database_path = credentials_database_path_in_dir(dir);
-    if !database_path.try_exists()? {
+    let Some(pool) = open_existing_database(dir).await? else {
         return Ok((Vec::new(), 0));
-    }
-
-    let pool = open_database(dir).await?;
+    };
+    let database_path = credentials_database_path_in_dir(dir);
     // The assertion path reverses this oldest-first order (section 6.2.2).
     let rows = sqlx::QueryBuilder::new(CREDENTIAL_SELECT)
         .push(" ORDER BY m.local_id")
@@ -845,8 +878,7 @@ async fn save_ctap2_credentials_async(
     credentials: &[StoredCtap2Credential],
 ) -> Result<()> {
     let pool = open_database(dir).await?;
-    let integrity_key = load_or_generate_hmac_key(dir)?;
-    let mut tx = pool.begin().await.wrap_err("beginning store transaction")?;
+    let (mut tx, integrity_key) = begin_integrity_write(&pool, dir).await?;
     let existing_timestamps: HashMap<Vec<u8>, (String, Option<String>, i64)> = sqlx::query!(
         "SELECT credential_id, created_at, last_used_at, local_id FROM credential_metadata"
     )
@@ -1107,20 +1139,26 @@ async fn delete_ctap2_credential_async(dir: &Path, credential_id: &[u8]) -> Resu
 }
 
 async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPinState>> {
-    nv_namespace::reject_marked_directory(dir)?;
-    let database_path = credentials_database_path_in_dir(dir);
-    if !database_path.exists() {
+    let Some(pool) = open_existing_database(dir).await? else {
         return Ok(None);
+    };
+    let state = read_client_pin_row(&mut *pool.acquire().await?).await?;
+    if let Some(state) = &state {
+        verify_client_pin_mac(&read_hmac_key(dir)?, state)?;
     }
+    Ok(state)
+}
 
-    let pool = open_database(dir).await?;
+async fn read_client_pin_row(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<StoredClientPinState>> {
     let Some(row) = sqlx::query(
         "SELECT pin_salt, pin_verifier, retries, integrity_mac, pin_code_point_length \
          FROM client_pin_state WHERE state_id = 1",
     )
-    .fetch_optional(&pool)
+    .fetch_optional(conn)
     .await
-    .wrap_err_with(|| format!("loading clientPIN state from {}", database_path.display()))?
+    .wrap_err("loading clientPIN state")?
     else {
         return Ok(None);
     };
@@ -1140,27 +1178,32 @@ async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPi
     if state.pin_salt.len() != 32 || state.pin_verifier.len() != 32 || state.retries > 8 {
         return Err(eyre!("invalid stored clientPIN state"));
     }
+    Ok(Some(state))
+}
+
+fn verify_client_pin_mac(key: &[u8; 32], state: &StoredClientPinState) -> Result<()> {
     let expected_mac = state
         .integrity_mac
         .as_ref()
         .ok_or_else(|| eyre!("clientPIN state is missing its integrity MAC"))?;
-    let key = read_hmac_key(dir)?;
-    let computed = compute_client_pin_mac(&key, &state)?;
+    let computed = compute_client_pin_mac(key, state)?;
     if !constant_time_equal(&computed, expected_mac) {
         return Err(eyre!("clientPIN state integrity check failed"));
     }
 
-    Ok(Some(state))
+    Ok(())
 }
 
-async fn save_client_pin_state_async(dir: &Path, state: &StoredClientPinState) -> Result<()> {
+async fn write_client_pin_row(
+    conn: &mut sqlx::SqliteConnection,
+    key: &[u8; 32],
+    state: &StoredClientPinState,
+) -> Result<()> {
     if state.pin_salt.len() != 32 || state.pin_verifier.len() != 32 || state.retries > 8 {
         return Err(eyre!("invalid clientPIN state"));
     }
 
-    let pool = open_database(dir).await?;
-    let key = load_or_generate_hmac_key(dir)?;
-    let integrity_mac = compute_client_pin_mac(&key, state)?;
+    let integrity_mac = compute_client_pin_mac(key, state)?;
     sqlx::query(
         "INSERT INTO client_pin_state \
          (state_id, pin_salt, pin_verifier, retries, integrity_mac, pin_code_point_length, updated_at) \
@@ -1178,10 +1221,9 @@ async fn save_client_pin_state_async(dir: &Path, state: &StoredClientPinState) -
     .bind(i64::from(state.retries))
     .bind(integrity_mac)
     .bind(state.pin_code_point_length.map(i64::from))
-    .execute(&pool)
+    .execute(conn)
     .await
     .wrap_err("saving clientPIN state")?;
-
     Ok(())
 }
 
@@ -1194,14 +1236,49 @@ async fn delete_client_pin_state_async(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn open_database(dir: &Path) -> Result<SqlitePool> {
+fn database_present(dir: &Path) -> Result<bool> {
     nv_namespace::reject_marked_directory(dir)?;
-    fs::create_dir_all(dir).wrap_err_with(|| format!("creating {}", dir.display()))?;
-    let database_path = credentials_database_path_in_dir(dir);
-    let database_url = format!("sqlite://{}", database_path.display());
-    let options = SqliteConnectOptions::from_str(&database_url)
-        .wrap_err_with(|| format!("building SQLite URL for {}", database_path.display()))?
-        .create_if_missing(true)
+    let path = credentials_database_path_in_dir(dir);
+    // Inspect the entry itself: a dangling database symlink is not a fresh store.
+    match fs::symlink_metadata(&path) {
+        Ok(entry) => {
+            let file = if entry.is_symlink() {
+                fs::metadata(&path).wrap_err_with(|| format!("inspecting {}", path.display()))?
+            } else {
+                entry
+            };
+            if !file.is_file() {
+                return Err(eyre!("credential store is not a file: {}", path.display()));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).wrap_err_with(|| format!("inspecting {}", path.display())),
+    }
+}
+
+async fn open_existing_database(dir: &Path) -> Result<Option<SqlitePool>> {
+    if !database_present(dir)? {
+        return Ok(None);
+    }
+    connect_database(dir, false).await.map(Some)
+}
+
+async fn open_database(dir: &Path) -> Result<SqlitePool> {
+    let create = !database_present(dir)?;
+    if create {
+        fs::create_dir_all(dir).wrap_err_with(|| format!("creating {}", dir.display()))?;
+    }
+    connect_database(dir, create).await
+}
+
+async fn connect_database(dir: &Path, create: bool) -> Result<SqlitePool> {
+    // SQLite itself recognizes a leading "file:" as a URI. Prefix relative
+    // paths, and pass the filename directly (SQLx requires valid UTF-8).
+    let database_path = Path::new(".").join(credentials_database_path_in_dir(dir));
+    let options = SqliteConnectOptions::new()
+        .filename(&database_path)
+        .create_if_missing(create)
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -1222,6 +1299,11 @@ async fn open_database(dir: &Path) -> Result<SqlitePool> {
     )
     .fetch_one(&pool)
     .await?;
+    if !create && !has_history {
+        return Err(eyre!(
+            "existing SQLite credential store has no migration history"
+        ));
+    }
     if has_history {
         let upgraded: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 20261029090000 AND success = 1)",
@@ -1244,6 +1326,10 @@ async fn open_database(dir: &Path) -> Result<SqlitePool> {
 
 fn read_hmac_key(dir: &Path) -> Result<[u8; 32]> {
     let path = dir.join(HMAC_KEY_FILE);
+    let metadata = fs::metadata(&path).wrap_err("inspecting integrity key")?;
+    if !metadata.is_file() || metadata.len() != 32 {
+        return Err(eyre!("invalid integrity key file"));
+    }
     let raw =
         fs::read(&path).wrap_err_with(|| format!("reading HMAC key from {}", path.display()))?;
     let length = raw.len();
@@ -1256,19 +1342,41 @@ fn read_hmac_key(dir: &Path) -> Result<[u8; 32]> {
     })
 }
 
-fn load_or_generate_hmac_key(dir: &Path) -> Result<[u8; 32]> {
+// Reserve SQLite's writer slot before inspecting either the file or the rows.
+// Keep it through the caller's update, without taking the TPM/management lock.
+async fn begin_integrity_write(
+    pool: &SqlitePool,
+    dir: &Path,
+) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, [u8; 32])> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let path = dir.join(HMAC_KEY_FILE);
-    if path.exists() {
-        read_hmac_key(dir)
-    } else {
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).wrap_err("generating HMAC key from system random")?;
-        fs::create_dir_all(dir).wrap_err_with(|| format!("creating {}", dir.display()))?;
-        fs::write(&path, key)
-            .wrap_err_with(|| format!("writing HMAC key to {}", path.display()))?;
-        log::info!("generated new HMAC integrity key at {}", path.display());
-        Ok(key)
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok((tx, read_hmac_key(dir)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e).wrap_err("inspecting integrity key path"),
     }
+
+    let protected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM client_pin_state) OR \
+         EXISTS(SELECT 1 FROM credential_metadata) OR \
+         EXISTS(SELECT 1 FROM daemon_config WHERE key = 'migration_encryption')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if protected {
+        return Err(eyre!("missing integrity key for established store"));
+    }
+
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).wrap_err("generating integrity key")?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(&key)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(path)
+        .wrap_err("publishing integrity key")?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok((tx, key))
 }
 
 fn compute_credential_mac(key: &[u8; 32], credential: &StoredCtap2Credential) -> Result<Vec<u8>> {
@@ -1403,6 +1511,147 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn test_pin_state() -> StoredClientPinState {
+        StoredClientPinState {
+            pin_salt: vec![1; 32],
+            pin_verifier: vec![2; 32],
+            pin_code_point_length: Some(4),
+            retries: 8,
+            integrity_mac: None,
+        }
+    }
+
+    #[test]
+    fn configured_pin_transition_requires_the_authenticated_expected_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let pin = test_pin_state();
+        transition_client_pin_state(dir, None, &pin).unwrap();
+        let saved = load_client_pin_state_from_dir(dir).unwrap();
+        let mut next = pin.clone();
+        next.retries -= 1;
+        for field in 0..4 {
+            let mut stale = pin.clone();
+            match field {
+                0 => stale.pin_salt[0] ^= 1,
+                1 => stale.pin_verifier[0] ^= 1,
+                2 => stale.pin_code_point_length = None,
+                _ => stale.retries -= 1,
+            }
+            assert!(transition_client_pin_state(dir, Some(&stale), &next).is_err());
+            assert_eq!(load_client_pin_state_from_dir(dir).unwrap(), saved);
+        }
+
+        // An unreadable MAC must not be replaced, even when all fields match.
+        let key = dir.join(HMAC_KEY_FILE);
+        let original = fs::read(&key).unwrap();
+        fs::write(&key, [0; 32]).unwrap();
+        assert!(transition_client_pin_state(dir, Some(&pin), &next).is_err());
+        fs::write(&key, original).unwrap();
+        assert_eq!(load_client_pin_state_from_dir(dir).unwrap(), saved);
+
+        delete_client_pin_state_from_dir(dir).unwrap();
+        assert!(transition_client_pin_state(dir, Some(&pin), &next).is_err());
+        fs::remove_file(&key).unwrap();
+        assert!(transition_client_pin_state(dir, Some(&pin), &next).is_err());
+        assert!(!key.exists());
+        assert_eq!(load_client_pin_state_from_dir(dir).unwrap(), None);
+    }
+
+    #[test]
+    fn first_pin_and_migration_setup_share_a_private_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let pin = test_pin_state();
+        let config = migration_crypto::create_configuration("store test phrase").unwrap();
+        for order in 0..3 {
+            let store = tempfile::tempdir().unwrap();
+            let dir = store.path();
+            let save_pin = || save_client_pin_state_to_dir(dir, &pin).unwrap();
+            let setup = || save_migration_setup(dir, &config, None).unwrap();
+            match order {
+                0 => {
+                    save_pin();
+                    setup();
+                }
+                1 => {
+                    setup();
+                    save_pin();
+                }
+                _ => {
+                    // Empty, migrated schema; start two independent store connections.
+                    save_default_pcr_policy(dir, &[7]).unwrap();
+                    let barrier = std::sync::Barrier::new(2);
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            save_pin();
+                        });
+                        barrier.wait();
+                        setup();
+                    });
+                }
+            }
+            let path = dir.join(HMAC_KEY_FILE);
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            let original_pin = load_client_pin_state_from_dir(dir).unwrap().unwrap();
+            assert_eq!(original_pin.retries, pin.retries);
+            assert!(load_migration_config(dir).unwrap().as_ref() == Some(&config));
+
+            // Move aside the trusted key; failed writes must leave both MACs valid.
+            let backup = dir.join("saved-key");
+            fs::rename(&path, &backup).unwrap();
+            let updated = StoredClientPinState {
+                retries: 7,
+                ..pin.clone()
+            };
+            assert!(save_client_pin_state_to_dir(dir, &updated).is_err());
+            assert!(save_migration_config(dir, &config).is_err());
+            assert!(save_ctap2_credentials_to_dir(dir, &[]).is_err());
+            assert!(!path.try_exists().unwrap());
+            fs::rename(&backup, &path).unwrap();
+            assert!(load_client_pin_state_from_dir(dir).unwrap().unwrap() == original_pin);
+            assert!(load_migration_config(dir).unwrap().as_ref() == Some(&config));
+
+            // Migration configuration remains protected even without a PIN row.
+            reset_authenticator_state_from_dir(dir).unwrap();
+            fs::rename(&path, &backup).unwrap();
+            assert!(save_client_pin_state_to_dir(dir, &pin).is_err());
+            assert!(!path.try_exists().unwrap());
+            fs::rename(&backup, &path).unwrap();
+            assert!(load_migration_config(dir).unwrap().as_ref() == Some(&config));
+            assert!(load_client_pin_state_from_dir(dir).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn setup_reuses_key_after_rollback_but_never_replaces_invalid_entries() {
+        let store = tempfile::tempdir().unwrap();
+        let dir = store.path();
+        let path = dir.join(HMAC_KEY_FILE);
+        let target = dir.join("absent");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let pin = test_pin_state();
+        assert!(save_client_pin_state_to_dir(dir, &pin).is_err());
+        assert!(path.is_symlink() && !target.try_exists().unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, [0; 31]).unwrap();
+        assert!(save_client_pin_state_to_dir(dir, &pin).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 31);
+        fs::remove_file(&path).unwrap();
+
+        let key = block_on_store(async {
+            let pool = open_database(dir).await?;
+            let (tx, key) = begin_integrity_write(&pool, dir).await?;
+            tx.rollback().await?;
+            Ok(key)
+        })
+        .unwrap();
+        save_client_pin_state_to_dir(dir, &pin).unwrap();
+        assert!(read_hmac_key(dir).unwrap() == key);
+        assert!(load_client_pin_state_from_dir(dir).unwrap().is_some());
+    }
+
     #[test]
     fn pin_loading_rejects_malformed_or_unauthenticated_state_without_creating_keys() {
         let dir = test_store_dir("pin-load-integrity");
@@ -1464,6 +1713,7 @@ mod tests {
         save_client_pin_state_to_dir(&dir, &valid).unwrap();
         fs::remove_file(dir.join(HMAC_KEY_FILE)).unwrap();
         assert!(load_client_pin_state_from_dir(&dir).is_err());
+        assert!(save_client_pin_state_to_dir(&dir, &valid).is_err());
         assert!(
             !dir.join(HMAC_KEY_FILE).exists(),
             "reads must not generate replacement keys"
@@ -1565,6 +1815,7 @@ mod tests {
             .unwrap();
         fs::remove_file(dir.join(HMAC_KEY_FILE)).unwrap();
         assert!(load_ctap2_credentials_from_dir(&dir).is_err());
+        assert!(save_ctap2_credentials_to_dir(&dir, &[]).is_err());
         assert!(
             !dir.join(HMAC_KEY_FILE).exists(),
             "reads must not replace integrity keys"
@@ -1700,12 +1951,44 @@ mod tests {
     }
 
     #[test]
-    fn missing_store_loads_empty_credentials() {
+    fn absent_store_reads_do_not_create_state() {
         let dir = test_store_dir("missing");
+        assert!(load_ctap2_credentials_from_dir(&dir).unwrap().is_empty());
+        assert!(load_credential_summaries_from_dir(&dir).unwrap().is_empty());
+        assert!(load_client_pin_state_from_dir(&dir).unwrap().is_none());
+        assert!(!dir.try_exists().unwrap());
+        fs::create_dir(&dir).unwrap();
+        // Simulate the open step after a previously observed file disappeared.
+        assert!(block_on_store(connect_database(&dir, false)).is_err());
+        assert!(!credentials_database_path_in_dir(&dir).try_exists().unwrap());
+        fs::remove_dir(dir).unwrap();
+    }
 
-        let credentials = load_ctap2_credentials_from_dir(&dir).expect("load credentials");
-
-        assert!(credentials.is_empty());
+    #[test]
+    fn malformed_store_is_not_absent_or_reinitialized() {
+        let dir = test_store_dir("malformed-store");
+        let expect_failure = || {
+            assert!(load_client_pin_state_from_dir(&dir).is_err());
+            assert!(load_credential_summaries_from_dir(&dir).is_err());
+            assert!(load_ctap2_credentials_from_dir(&dir).is_err());
+        };
+        fs::write(&dir, b"not a directory").unwrap();
+        expect_failure();
+        assert_eq!(fs::read(&dir).unwrap(), b"not a directory");
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let db = credentials_database_path_in_dir(&dir);
+        for bytes in [b"".as_slice(), b"not a database"] {
+            fs::write(&db, bytes).unwrap();
+            expect_failure();
+            assert_eq!(fs::read(&db).unwrap(), bytes);
+        }
+        fs::remove_file(&db).unwrap();
+        let missing = dir.join("missing.db");
+        std::os::unix::fs::symlink(&missing, &db).unwrap();
+        expect_failure();
+        assert!(!missing.try_exists().unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

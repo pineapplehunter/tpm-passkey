@@ -7,12 +7,14 @@ fn new_pin_authenticator() -> Authenticator {
     let mut authenticator = Authenticator::new(store, None);
     let correct = Sha256::digest(b"1234");
     let salt = vec![0x31; 32];
-    authenticator.client_pin = Some(ClientPinState {
-        pin_code_point_length: None,
-        pin_verifier: pin_verifier(&salt, &correct[..16]),
-        pin_salt: salt,
-        retries: PIN_RETRIES,
-    });
+    authenticator
+        .transition_client_pin(ClientPinState {
+            pin_code_point_length: None,
+            pin_verifier: pin_verifier(&salt, &correct[..16]),
+            pin_salt: salt,
+            retries: PIN_RETRIES,
+        })
+        .unwrap();
     authenticator
 }
 
@@ -25,8 +27,6 @@ fn pin_load_failure_blocks_operations_until_repair_or_explicit_reset() {
         }
     }
     let auth = new_pin_authenticator();
-    auth.persist_client_pin(auth.client_pin.as_ref().unwrap())
-        .unwrap();
     let store = auth.store_dir.clone();
     let key_path = store.join("integrity.hmac-key");
     let key = std::fs::read(&key_path).unwrap();
@@ -157,18 +157,16 @@ fn pin_exhaustion_persists_across_power_cycles() {
 #[test]
 fn retry_state_fails_closed_when_persistence_fails() {
     let mut authenticator = new_pin_authenticator();
-    // A file in place of the directory makes the next store write fail.
-    std::fs::write(&authenticator.store_dir, b"not a directory").unwrap();
+    std::fs::remove_dir_all(&authenticator.store_dir).unwrap();
     assert_eq!(
         authenticator.authenticate_pin(&[0; 16]),
         Err(ErrorStatus::OperationDenied)
     );
-    assert_eq!(authenticator.client_pin.as_ref().unwrap().retries, 7);
+    assert!(authenticator.client_pin_load_failed);
     let correct = Sha256::digest(b"1234");
     assert_eq!(
         authenticator.authenticate_pin(&correct[..16]),
         Err(ErrorStatus::OperationDenied)
     );
-    assert_eq!(authenticator.client_pin.as_ref().unwrap().retries, 7);
-    std::fs::remove_file(authenticator.store_dir).unwrap();
+    assert!(!authenticator.store_dir.exists());
 }

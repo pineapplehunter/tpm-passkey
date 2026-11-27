@@ -2934,6 +2934,7 @@ dependencies = [
  "serde",
  "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "tpm-passkey-protocol",
  "tss-esapi",
