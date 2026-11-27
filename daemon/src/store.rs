@@ -303,7 +303,13 @@ pub fn delete_client_pin_state_from_dir(dir: impl AsRef<Path>) -> Result<()> {
 pub fn reset_authenticator_state_from_dir(dir: impl AsRef<Path>) -> Result<()> {
     block_on_store(async {
         let pool = open_database(dir.as_ref()).await?;
+        let mut identifier = [0u8; 16];
+        getrandom::fill(&mut identifier).wrap_err("generating CTAP reset device identifier")?;
         let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO daemon_config (key, value) VALUES ('ctap_device_identifier', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP")
+            .bind(identifier.as_slice())
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query!("DELETE FROM credential_metadata")
             .execute(&mut *transaction)
             .await?;
@@ -1217,6 +1223,18 @@ mod tests {
 
     #[test]
     fn reset_is_atomic_and_removes_rows_not_loaded_by_the_daemon() {
+        fn device_identifier(dir: &Path) -> Vec<u8> {
+            block_on_store(async {
+                let pool = open_database(dir).await?;
+                Ok(sqlx::query_scalar(
+                    "SELECT value FROM daemon_config WHERE key = 'ctap_device_identifier'",
+                )
+                .fetch_one(&pool)
+                .await?)
+            })
+            .unwrap()
+        }
+
         let dir = test_store_dir("atomic-reset");
         save_ctap2_credentials_to_dir(&dir, &[test_credential(vec![1], "example.test", 0)])
             .unwrap();
@@ -1237,7 +1255,10 @@ mod tests {
                 .execute(&pool).await?;
             Ok(())
         }).unwrap();
+        let original_id = device_identifier(&dir);
+        assert_eq!(original_id.len(), 16);
         assert!(reset_authenticator_state_from_dir(&dir).is_err());
+        assert_eq!(device_identifier(&dir), original_id);
         assert_eq!(load_ctap2_credentials_from_dir(&dir).unwrap().len(), 1);
         assert!(load_client_pin_state_from_dir(&dir).unwrap().is_some());
         block_on_store(async {
@@ -1252,6 +1273,11 @@ mod tests {
         assert!(load_ctap2_credentials_from_dir(&dir).unwrap().is_empty());
         assert!(load_client_pin_state_from_dir(&dir).unwrap().is_none());
         assert_eq!(load_default_pcr_policy(&dir).unwrap(), Some(vec![7]));
+        let new_id = device_identifier(&dir);
+        assert_eq!(new_id.len(), 16);
+        assert_ne!(new_id, original_id);
+        reset_authenticator_state_from_dir(&dir).unwrap();
+        assert_ne!(device_identifier(&dir), new_id);
         fs::remove_dir_all(dir).unwrap();
     }
 

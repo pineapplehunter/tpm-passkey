@@ -40,7 +40,11 @@ if sys.argv[1] == 'prepare':
 else:
     with sqlite3.connect(STORE) as upgraded, sqlite3.connect(SNAPSHOT) as snapshot:
         assert upgraded.execute('SELECT * FROM client_pin_state').fetchall() == snapshot.execute('SELECT * FROM client_pin_state').fetchall(), 'upgrade altered the client PIN'
-        for table in ('credential_metadata', 'credential_keyslots', 'credential_tokens', 'daemon_config'):
+        for table in ('credential_metadata', 'credential_keyslots', 'credential_tokens', 'credential_hmac_secret'):
             assert upgraded.execute('SELECT count(*) FROM ' + table).fetchone() == (0,), table
+        # The legacy configuration is gone, but the subsequent CTAP migration
+        # initializes a 128-bit identifier even on an upgraded store.
+        config = upgraded.execute('SELECT key, typeof(value), length(value) FROM daemon_config').fetchall()
+        assert config == [('ctap_device_identifier', 'blob', 16)], config
     SNAPSHOT.unlink()
     print('destructive upgrade removed old credentials/config and preserved the exact client PIN state')
