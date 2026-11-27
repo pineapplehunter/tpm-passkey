@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -240,9 +240,7 @@ impl Authenticator {
         }
     }
 
-    fn load_credentials_from_disk(
-        store_dir: &PathBuf,
-    ) -> color_eyre::Result<(Vec<Credential>, i64)> {
+    fn load_credentials_from_disk(store_dir: &Path) -> color_eyre::Result<(Vec<Credential>, i64)> {
         store::load_credentials_with_highest_id(store_dir).map(|(credentials, highest)| {
             (
                 credentials.into_iter().map(Credential::from).collect(),

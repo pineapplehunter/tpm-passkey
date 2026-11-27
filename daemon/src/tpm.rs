@@ -170,16 +170,12 @@ impl Tpm {
         Ok(())
     }
 
-    pub fn create_credential_key(&mut self) -> Result<TpmCredential> {
-        self.create_credential_key_with_auth(None)
-    }
-
     /// A distinct TPM migration authority with a random authorization value.
     /// The caller must encrypt that value before persisting any migration data.
     pub fn create_migration_authority(&mut self) -> Result<TpmCredential> {
         let mut auth = Zeroizing::new(vec![0; 32]);
         getrandom::fill(&mut auth).wrap_err("generating TPM migration authorization")?;
-        self.create_credential_key_with_auth(Some(&auth))
+        self.create_credential_key_with_policy_and_auth(None, Some(&auth))
     }
 
     pub fn create_credential_key_with_policy(
@@ -187,13 +183,6 @@ impl Tpm {
         policy: Option<&PcrPolicyBinding>,
     ) -> Result<TpmCredential> {
         self.create_credential_key_with_policy_and_auth(policy, None)
-    }
-
-    fn create_credential_key_with_auth(
-        &mut self,
-        auth_value: Option<&[u8]>,
-    ) -> Result<TpmCredential> {
-        self.create_credential_key_with_policy_and_auth(None, auth_value)
     }
 
     fn create_credential_key_with_policy_and_auth(
@@ -581,10 +570,6 @@ impl Tpm {
             authority_name: Some(authority_name.to_vec()),
             authority_signature: Some(signature_bytes),
         })
-    }
-
-    pub fn sign_digest(&mut self, credential: &TpmCredential, digest: &[u8]) -> Result<Vec<u8>> {
-        self.sign_digest_with_policy(credential, None, None, digest)
     }
 
     pub fn sign_digest_with_policy(

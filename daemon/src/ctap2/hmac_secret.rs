@@ -54,7 +54,7 @@ impl Prepared {
     /// the assertion's actual UV bit. If absent, the caller omits this output.
     pub(super) fn output(&self, credential_random: &[u8; 32]) -> Result<Vec<u8>, ErrorStatus> {
         let mut plain = Zeroizing::new(Vec::with_capacity(self.salts.len()));
-        for salt in self.salts.chunks_exact(32) {
+        for salt in self.salts.as_chunks::<32>().0 {
             let mut mac = HmacSha256::new_from_slice(credential_random)
                 .map_err(|_| ErrorStatus::OperationDenied)?;
             mac.update(salt);

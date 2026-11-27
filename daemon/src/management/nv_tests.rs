@@ -220,7 +220,7 @@ pub(crate) fn exercise(tpm: &mut tpm::Tpm, run: &Path) -> Result<()> {
         Ok(())
     })?;
     assert!(rpc(tpm, CredentialInfo { local_id: 2 }).ok);
-    let db = store::credentials_database_path_in_dir(&run.join("management"));
+    let db = store::credentials_database_path_in_dir(run.join("management"));
     let old_snapshot = std::fs::read(&db)?;
     let (g, _) = tpm.pin_nv_status(index, &installation)?;
     let pending = tpm.begin_pin_nv_reset(index, &installation, g, || Ok(()))?;

@@ -51,8 +51,10 @@ fn make_request() -> Value {
 
 #[test]
 fn pin_probe_and_protocol_header_precede_options_and_algorithm_selection() {
-    let mut auth = Authenticator::default();
-    auth.approval = Box::new(Outcome(approval::ApprovalOutcome::Approved));
+    let mut auth = Authenticator {
+        approval: Box::new(Outcome(approval::ApprovalOutcome::Approved)),
+        ..Authenticator::default()
+    };
     for (param, protocol, expected) in [
         (vec![], None, ErrorStatus::PinNotSet),
         (vec![], Some(99), ErrorStatus::PinNotSet),
@@ -84,19 +86,21 @@ fn pin_probe_and_protocol_header_precede_options_and_algorithm_selection() {
 #[test]
 fn rejected_requests_do_not_use_bind_or_destroy_a_token() {
     for protocol in [1, 2] {
-        let mut auth = Authenticator::default();
-        auth.approval = Box::new(Outcome(approval::ApprovalOutcome::Cancelled));
-        auth.pin_uv_auth_token = Some(PinUvAuthToken {
-            protocol,
-            value: Zeroizing::new(vec![42; 32]),
-            issuance: Arc::new(()),
-            permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL
-                | Ctap2PermissionFlags::GET_ASSERTION,
-            rp_id: None,
-            issued_at: Instant::now(),
-            first_used_at: None,
-            user_present_until: None,
-        });
+        let mut auth = Authenticator {
+            approval: Box::new(Outcome(approval::ApprovalOutcome::Cancelled)),
+            pin_uv_auth_token: Some(PinUvAuthToken {
+                protocol,
+                value: Zeroizing::new(vec![42; 32]),
+                issuance: Arc::new(()),
+                permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL
+                    | Ctap2PermissionFlags::GET_ASSERTION,
+                rp_id: None,
+                issued_at: Instant::now(),
+                first_used_at: None,
+                user_present_until: None,
+            }),
+            ..Authenticator::default()
+        };
         let tag = |message: &[u8]| {
             let mut mac = HmacSha256::new_from_slice(&[42; 32]).unwrap();
             mac.update(message);

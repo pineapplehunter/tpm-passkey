@@ -1,5 +1,6 @@
+#[cfg(test)]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     fs,
     future::Future,
     io::{ErrorKind, Write},
@@ -226,14 +227,6 @@ pub fn dev_store_dir() -> PathBuf {
     PathBuf::from(DEV_STORE_DIR)
 }
 
-pub fn credentials_database_path() -> PathBuf {
-    credentials_database_path_in_dir(dev_store_dir())
-}
-
-pub fn load_ctap2_credentials() -> Result<Vec<StoredCtap2Credential>> {
-    load_ctap2_credentials_from_dir(dev_store_dir())
-}
-
 pub fn load_ctap2_credentials_from_dir(
     dir: impl AsRef<Path>,
 ) -> Result<Vec<StoredCtap2Credential>> {
@@ -282,11 +275,8 @@ async fn classify_write_error(
     error
 }
 
-pub fn save_ctap2_credentials(credentials: &[StoredCtap2Credential]) -> Result<()> {
-    save_ctap2_credentials_to_dir(dev_store_dir(), credentials)
-}
-
-pub fn save_ctap2_credentials_to_dir(
+#[cfg(test)]
+pub(crate) fn save_ctap2_credentials_to_dir(
     dir: impl AsRef<Path>,
     credentials: &[StoredCtap2Credential],
 ) -> Result<()> {
@@ -901,6 +891,7 @@ pub(crate) fn enroll_credential(
     })
 }
 
+#[cfg(test)]
 async fn save_ctap2_credentials_async(
     dir: &Path,
     credentials: &[StoredCtap2Credential],
@@ -932,6 +923,7 @@ async fn save_ctap2_credentials_async(
         .wrap_err("committing credential store transaction")
 }
 
+#[cfg(test)]
 async fn replace_credential_rows(
     tx: &mut sqlx::SqliteConnection,
     credentials: &[StoredCtap2Credential],
