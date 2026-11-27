@@ -263,7 +263,7 @@ def main():
         assertion.verify(assertion_challenge, keys[assertion.credential["id"]])
 
     # Neither resident enrollment requested hmac-secret. The authenticator
-    # still associated the randoms (§12.7), but sent no unsolicited output.
+    # still associated the randoms (section 12.7), but sent no unsolicited output.
     non_uv = hmac_assertions(ctap, rp_id, keys, PinProtocolV1())
     assert hmac_assertions(ctap, rp_id, keys, PinProtocolV2(), two_salts=True) == non_uv
     with_uv = hmac_assertions(ctap, rp_id, keys, PinProtocolV2(), verified=True)

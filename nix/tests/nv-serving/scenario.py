@@ -64,7 +64,7 @@ def assertion(ctap, pin=None, token=None, extensions=None):
 
 def check_credential(ctap, pin, after_reboot):
     # Level 2 hides this resident credential without a list and without UV,
-    # but permits the same explicit ID even without a PIN token (§12.1).
+    # but permits the same explicit ID even without a PIN token (section 12.1).
     expect_status(CtapError.ERR.NO_CREDENTIALS,
                   lambda: ctap.get_assertion(RP, os.urandom(32)))
     # Exercise python-fido2's extension processor: fresh key agreement per

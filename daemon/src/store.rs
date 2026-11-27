@@ -558,7 +558,7 @@ async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Crede
     }
 
     let pool = open_database(dir).await?;
-    // The assertion path reverses this oldest-first order (§6.2.2). Local IDs
+    // The assertion path reverses this oldest-first order (section 6.2.2). Local IDs
     // preserve registration order even when timestamps tie or rows are rewritten.
     let rows = sqlx::query(
         "SELECT m.credential_id, m.rp_id, m.discoverable, m.user_handle, m.user_name, m.user_display_name, \

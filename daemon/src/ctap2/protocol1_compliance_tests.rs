@@ -280,7 +280,7 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
 }
 
 // Five scalars, including U+0000 and a combining mark; neither five bytes nor five graphemes.
-const REPLACEMENT: &str = "\0e\u{301}水7";
+const REPLACEMENT: &str = "\0e\u{301}\u{6c34}7";
 
 fn persisted_length(auth: &mut Authenticator) -> Option<u8> {
     if auth.nv.is_some() {

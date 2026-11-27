@@ -895,10 +895,13 @@ fn client_pin_wire_shape_and_permission_validation_follow_ctap22() {
     );
 
     assert_eq!(
-        validate_new_pin("éé".as_bytes()),
+        validate_new_pin("\u{e9}\u{e9}".as_bytes()),
         Err(ErrorStatus::PinPolicyViolation)
     );
-    assert_eq!(validate_new_pin("éééé".as_bytes()), Ok(4));
+    assert_eq!(
+        validate_new_pin("\u{e9}\u{e9}\u{e9}\u{e9}".as_bytes()),
+        Ok(4)
+    );
 
     let secret = EphemeralSecret::generate();
     let Value::Map(mut key) = client_key_agreement(&secret) else {
@@ -978,7 +981,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     let mut authenticator =
         Authenticator::new_with_approval(store_dir.clone(), None, Box::new(AlwaysApprove));
 
-    // ── Setup: set PIN and get a token ──────────────────────────────────
+    // Setup: set PIN and get a token
 
     let client_secret = EphemeralSecret::generate();
     let server_key = client_pin_key_agreement(&mut authenticator, 2);
@@ -1157,7 +1160,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
         Err(ErrorStatus::PinAuthInvalid)
     );
 
-    // ── getAssertion HMAC: clientDataHash only (CTAP 2.1 §6.2.1) ───────
+    // getAssertion HMAC: clientDataHash only (CTAP 2.1 section 6.2.1)
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: token,
@@ -1182,7 +1185,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     assert_eq!(
         result,
         Ok(true),
-        "getAssertion HMAC message is clientDataHash (§6.2.1)"
+        "getAssertion HMAC message is clientDataHash (section 6.2.1)"
     );
 
     std::fs::remove_dir_all(store_dir).expect("remove test store");

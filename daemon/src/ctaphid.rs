@@ -407,7 +407,7 @@ impl PacketHandler {
         received_at: Instant,
     ) -> Option<PacketOutcome> {
         // Continuations without a matching initialization packet are spurious,
-        // even if their CID was never allocated (CTAP §11.2.5.4).
+        // even if their CID was never allocated (CTAP section 11.2.5.4).
         let Some(pending) = self.pending.as_mut() else {
             return Some(PacketOutcome::Ignored);
         };

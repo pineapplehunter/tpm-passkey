@@ -12,6 +12,7 @@
 
 ## Workflow
 
+- Keep source code, including comments and test fixtures, ASCII-only. Use escapes when tests need non-ASCII text at runtime.
 - Run flake-provided tools with `nix develop --quiet -c`.
 - After Rust changes, run `nix fmt`, `cargo check`, and `cargo test` in the dev shell.
 - Validate flake changes with `nix flake check`.

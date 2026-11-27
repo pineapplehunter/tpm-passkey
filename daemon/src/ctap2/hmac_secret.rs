@@ -1,4 +1,4 @@
-//! Assertion processing for CTAP 2.2 PS §12.7 (`#sctn-hmac-secret-extension`).
+//! Assertion processing for CTAP 2.2 PS section 12.7 (`#sctn-hmac-secret-extension`).
 use super::*;
 
 /// May be moved into the pending assertion. Never retain a credential random

@@ -14,7 +14,7 @@ pub(super) fn decode_map(body: &[u8]) -> Result<Vec<(Value, Value)>, ErrorStatus
 }
 
 /// Validate CTAP's wire-level canonical form before allocating a Value tree.
-/// Ciborium does the CBOR parsing; this adds the restrictions from CTAP §8.
+/// Ciborium does the CBOR parsing; this adds the restrictions from CTAP section 8.
 /// In particular, round-trip serialization is not a validator: CTAP preserves
 /// float widths, whereas a general-purpose encoder may shorten floats.
 fn validate_canonical(body: &[u8]) -> Result<(), ErrorStatus> {
@@ -101,7 +101,7 @@ fn scan_item(body: &[u8], offset: &mut usize, depth: usize) -> Result<Range<usiz
 
 /// Return a parameter's exact canonical bytes (including float widths).
 /// Authenticated command parameters must not be decoded and reserialized before
-/// MAC verification, which would change valid wide-float encodings (§8).
+/// MAC verification, which would change valid wide-float encodings (section 8).
 pub(super) fn encoded_map_value(body: &[u8], key: u64) -> Result<Option<&[u8]>, ErrorStatus> {
     validate_canonical(body)?;
     let mut decoder = Decoder::from(body);

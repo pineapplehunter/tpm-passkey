@@ -63,7 +63,7 @@ pub const AAGUID: [u8; 16] = [
     0x6c, 0x74, 0x70, 0x6d, 0xf1, 0xd0, 0x42, 0x00, 0x80, 0x01, 0x54, 0x50, 0x4d, 0x46, 0x49, 0x44,
 ];
 
-// CTAP 2.2 §6.5.5.1: initialize a key pair for each supported protocol.
+// CTAP 2.2 section 6.5.5.1: initialize a key pair for each supported protocol.
 struct AgreementKeys([EphemeralSecret; 2]);
 
 impl AgreementKeys {
@@ -406,7 +406,7 @@ impl Authenticator {
     }
 
     /// authenticatorReset (0x07): factory-resets the authenticator, deleting all
-    /// credentials and clearing the configured PIN. CTAP2.2 §6.6 requires user
+    /// credentials and clearing the configured PIN. CTAP2.2 section 6.6 requires user
     /// presence (and, when set, alwaysUv) before performing the reset.
     fn reset(&mut self, reset_window_open: bool) -> Result<Vec<u8>, ErrorStatus> {
         if !reset_window_open {
@@ -436,7 +436,7 @@ impl Authenticator {
     }
 
     /// authenticatorSelection (0x0B): returns success once
-    /// the user has given consent. CTAP2.2 §6.9. The actual user gesture is
+    /// the user has given consent. CTAP2.2 section 6.9. The actual user gesture is
     /// collected by the transport/UI; here we just confirm approval.
     fn selection(&mut self) -> Result<Vec<u8>, ErrorStatus> {
         self.user_presence_approved(
@@ -448,19 +448,19 @@ impl Authenticator {
 
     /// authenticatorBioEnrollment (0x09): biometric enrollment management.
     /// This authenticator has no built-in biometric user verification method,
-    /// so the command is not supported. CTAP2.2 §6.7.
+    /// so the command is not supported. CTAP2.2 section 6.7.
     fn bio_enrollment(&mut self, _body: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
         Err(ErrorStatus::InvalidCommand)
     }
 
     /// authenticatorLargeBlobs (0x0C): large blob storage (credBlob / largeBlob
-    /// extensions). Not yet implemented. CTAP2.2 §6.10.
+    /// extensions). Not yet implemented. CTAP2.2 section 6.10.
     fn large_blobs(&mut self, _body: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
         Err(ErrorStatus::InvalidCommand)
     }
 
     /// authenticatorConfig (0x0D): authenticator configuration (enterprise
-    /// attestation, alwaysUv, minPINLength). Not yet implemented. CTAP2.2 §6.11.
+    /// attestation, alwaysUv, minPINLength). Not yet implemented. CTAP2.2 section 6.11.
     fn config(&mut self, _body: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
         Err(ErrorStatus::InvalidCommand)
     }
@@ -497,7 +497,7 @@ impl Authenticator {
         let hmac_requested =
             match extensions.and_then(|map| cbor_codec::map_value(map, "hmac-secret")) {
                 None => false,
-                // §12.7 requests this extension with true. Firefox may send an
+                // section 12.7 requests this extension with true. Firefox may send an
                 // explicit false for an ordinary registration; treat it as absent.
                 Some(Value::Bool(requested)) => *requested,
                 Some(_) => return Err(ErrorStatus::CborUnexpectedType),
@@ -562,7 +562,7 @@ impl Authenticator {
 
         let cached_user_presence =
             user_verified && self.pin_uv_auth_token_has_cached_user_presence();
-        // §6.1.2 step 12 precedes the normal UP/token-consumption step.
+        // section 6.1.2 step 12 precedes the normal UP/token-consumption step.
         // Exclusion is reported even if the presence wait times out, without
         // consuming the token's permissions or cached user presence.
         if excluded_credential_exists(&self.credentials, rp_id, exclude_list, user_verified) {
@@ -648,7 +648,7 @@ impl Authenticator {
                 return Err(ErrorStatus::OperationDenied);
             }
         };
-        // §12.7: support later use even when not requested during enrollment.
+        // section 12.7: support later use even when not requested during enrollment.
         let sealed = tpm
             .seal_cred_random(&credential_id, &key, &policy, &authority)
             .map_err(|_| {
@@ -836,7 +836,7 @@ impl Authenticator {
                 extensions.as_ref(),
             );
 
-            // §§6.1.3/6.2 require the user handle for discoverable credentials,
+            // sections 6.1.3/6.2 require the user handle for discoverable credentials,
             // even when selected by an allowList. Keep identifying names out of
             // allow-list responses, where account selection is unnecessary.
             let user = (credential.discoverable || allow_list.is_none())
@@ -1098,7 +1098,7 @@ impl Authenticator {
             Some(_) => return Err(ErrorStatus::CborUnexpectedType),
             None => None,
         };
-        // §6.5.5: check presence before protocol support; leave COSE-key and
+        // section 6.5.5: check presence before protocol support; leave COSE-key and
         // PIN validation to their ordered steps within each subcommand.
         let required: &[i128] = match sub_command {
             3 => &[3, 4, 5],
@@ -1215,7 +1215,7 @@ impl Authenticator {
 
         let auth_param = auth_param.ok_or(ErrorStatus::PuatRequired)?;
         let protocol = protocol.ok_or(ErrorStatus::MissingParameter)?;
-        // §§6.8.2–6: check mandatory members before protocol support; do not
+        // sections 6.8.2-6: check mandatory members before protocol support; do not
         // interpret a present rpIDHash, descriptor or user as authorization.
         if matches!(sub_command, 4 | 6 | 7) {
             let params = params.ok_or(ErrorStatus::MissingParameter)?;
@@ -1863,7 +1863,7 @@ impl Authenticator {
             approval::ApprovalOutcome::Approved => Ok(()),
             approval::ApprovalOutcome::Cancelled => Err(ErrorStatus::KeepaliveCancel),
             approval::ApprovalOutcome::Denied => Err(ErrorStatus::OperationDenied),
-            // §6.1.2/§6.2.2 UP timeout: OPERATION_DENIED. §6.6/§6.9 timeout:
+            // section 6.1.2/section 6.2.2 UP timeout: OPERATION_DENIED. section 6.6/section 6.9 timeout:
             // USER_ACTION_TIMEOUT. The caller selects its normative status.
             approval::ApprovalOutcome::TimedOut => Err(timeout_error),
         }
@@ -2380,7 +2380,7 @@ fn validate_make_credential_entities(
     rp: &[(Value, Value)],
     user: &[(Value, Value)],
 ) -> Result<(), ErrorStatus> {
-    // §6.1: ignore the removed `icon` member in both entities.
+    // section 6.1: ignore the removed `icon` member in both entities.
     if map_text(rp, "id").is_none() || map_value(rp, "name").is_some_and(|v| v.as_text().is_none())
     {
         return Err(ErrorStatus::CborUnexpectedType);
