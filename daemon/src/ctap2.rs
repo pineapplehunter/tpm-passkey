@@ -104,8 +104,10 @@ pub struct Authenticator {
     pin_uv_auth_token: Option<PinUvAuthToken>,
     consecutive_pin_mismatches: u8,
     management: Option<ManagementState>,
+    // Standalone handle_cbor only. The HID worker uses the transport's window.
     powered_up_at: Instant,
     operation_cancelled: Option<Arc<AtomicBool>>,
+    operation_deadline: Option<Instant>,
     operation_status: Option<Arc<AtomicU8>>,
 }
 
@@ -154,6 +156,12 @@ struct PendingAssertion {
     token: Option<Vec<u8>>,
     user_presence: bool,
     user_verified: bool,
+}
+
+pub(crate) fn in_reset_window(power_up: Instant, receipt: Instant) -> bool {
+    receipt
+        .checked_duration_since(power_up)
+        .is_some_and(|age| age <= Duration::from_secs(10))
 }
 
 impl Authenticator {
@@ -213,6 +221,7 @@ impl Authenticator {
             management: None,
             powered_up_at: Instant::now(),
             operation_cancelled: None,
+            operation_deadline: None,
             operation_status: None,
         }
     }
@@ -237,18 +246,28 @@ impl Authenticator {
         }
     }
 
-    pub fn handle_cbor_controlled(
+    pub(crate) fn handle_cbor_controlled(
         &mut self,
         payload: &[u8],
         cancelled: Arc<AtomicBool>,
         status: Arc<AtomicU8>,
+        reset_window_open: bool,
+        deadline: Instant,
     ) -> Vec<u8> {
-        self.operation_cancelled = Some(cancelled.clone());
+        self.operation_deadline = Some(deadline);
+        self.operation_cancelled = Some(cancelled);
         self.operation_status = Some(status);
-        let response = self.handle_cbor(payload);
+        // Gate both backends before any NV access, approval or CTAP dispatch.
+        let response = if self.operation_is_cancelled() {
+            error_response(ErrorStatus::KeepaliveCancel)
+        } else {
+            self.handle_cbor_with_window(payload, reset_window_open)
+        };
+        let stopped = self.operation_is_cancelled();
+        self.operation_deadline = None;
         self.operation_cancelled = None;
         self.operation_status = None;
-        if cancelled.load(Ordering::SeqCst) {
+        if stopped {
             self.cancel_pending();
             return error_response(ErrorStatus::KeepaliveCancel);
         }
@@ -256,13 +275,27 @@ impl Authenticator {
     }
 
     pub fn handle_cbor(&mut self, payload: &[u8]) -> Vec<u8> {
-        if self.nv.is_some() {
-            return self.handle_nv_cbor(payload);
-        }
-        self.dispatch_cbor(payload, Instant::now())
+        self.handle_cbor_with_window(payload, in_reset_window(self.powered_up_at, Instant::now()))
     }
 
-    fn dispatch_cbor(&mut self, payload: &[u8], received_at: Instant) -> Vec<u8> {
+    fn handle_cbor_with_window(&mut self, payload: &[u8], reset_window_open: bool) -> Vec<u8> {
+        let response = if self.nv.is_some() {
+            self.handle_nv_cbor(payload, reset_window_open)
+        } else {
+            self.dispatch_cbor(payload, reset_window_open)
+        };
+        // Errors, including malformed commands rejected before dispatch, break
+        // the sequence of successful CM Begin/GetNext operations.
+        if response.first() != Some(&0) {
+            self.management = None;
+        }
+        response
+    }
+
+    fn dispatch_cbor(&mut self, payload: &[u8], reset_window_open: bool) -> Vec<u8> {
+        if self.operation_is_cancelled() {
+            return error_response(ErrorStatus::KeepaliveCancel);
+        }
         // Only an immediately following, parameterless GetNextAssertion may use
         // the retained salts/key. Invalid and unknown commands interrupt it too.
         if payload != [u8::from(Ctap2Command::GetNextAssertion)] {
@@ -319,7 +352,7 @@ impl Authenticator {
             Ctap2Command::CredentialManagementPreview => Err(ErrorStatus::InvalidCommand),
             Ctap2Command::Reset => {
                 if body.is_empty() {
-                    self.reset(received_at)
+                    self.reset(reset_window_open)
                 } else {
                     Err(ErrorStatus::InvalidCbor)
                 }
@@ -357,8 +390,9 @@ impl Authenticator {
         }
     }
 
-    pub(crate) fn discard_assertion(&mut self) {
+    pub(crate) fn discard_continuations(&mut self) {
         self.pending_assertion = None;
+        self.management = None;
     }
 
     pub fn cancel_pending(&mut self) {
@@ -367,16 +401,15 @@ impl Authenticator {
     }
 
     fn clear_pending_authority(&mut self) {
-        self.pending_assertion = None;
-        self.management = None;
+        self.discard_continuations();
         self.pin_uv_auth_token = None;
     }
 
     /// authenticatorReset (0x07): factory-resets the authenticator, deleting all
     /// credentials and clearing the configured PIN. CTAP2.2 §6.6 requires user
     /// presence (and, when set, alwaysUv) before performing the reset.
-    fn reset(&mut self, received_at: Instant) -> Result<Vec<u8>, ErrorStatus> {
-        if received_at.saturating_duration_since(self.powered_up_at) > Duration::from_secs(10) {
+    fn reset(&mut self, reset_window_open: bool) -> Result<Vec<u8>, ErrorStatus> {
+        if !reset_window_open {
             return Err(ErrorStatus::NotAllowed);
         }
         self.user_presence_approved(
@@ -1809,9 +1842,11 @@ impl Authenticator {
         if let Some(status) = &self.operation_status {
             status.store(2, Ordering::SeqCst);
         }
+        let approval_deadline = Instant::now() + approval::DEFAULT_APPROVAL_TIMEOUT;
         let control = approval::ApprovalControl::new(
             self.operation_cancelled.clone(),
-            Instant::now() + approval::DEFAULT_APPROVAL_TIMEOUT,
+            self.operation_deadline
+                .map_or(approval_deadline, |d| d.min(approval_deadline)),
         );
         let outcome = self.approval.approve_context_controlled(context, &control);
         if let Some(status) = &self.operation_status {
@@ -1835,9 +1870,11 @@ impl Authenticator {
     }
 
     fn operation_is_cancelled(&self) -> bool {
-        self.operation_cancelled
-            .as_ref()
-            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+        self.operation_deadline.is_some_and(|d| Instant::now() >= d)
+            || self
+                .operation_cancelled
+                .as_ref()
+                .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
     }
 
     fn validate_pin_uv_auth(
@@ -2765,4 +2802,4 @@ mod pin_compliance_tests;
 #[cfg(test)]
 mod protocol1_compliance_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1179,6 +1179,59 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     std::fs::remove_dir_all(store_dir).expect("remove test store");
 }
 
+// Two distinct RPs and two credentials for the first RP make either Next
+// command observable before exhaustion.
+pub(crate) fn cm_cursor_fixture(enumerate_rps: bool) -> (Authenticator, Vec<u8>, Vec<u8>) {
+    let rp = "example.com";
+    let mut auth = authenticator_with_credentials(
+        rp,
+        vec![
+            test_credential(vec![1], rp, 0),
+            test_credential(vec![2], rp, 0),
+        ],
+    );
+    let mut third = auth.credentials[0].clone();
+    third.id = vec![3];
+    third.rp_id = "other.example".to_owned();
+    auth.credentials.push(third);
+    let token = install_credential_management_token(&mut auth, None);
+    let (sub, params) = if enumerate_rps {
+        (2, None)
+    } else {
+        (
+            4,
+            Some(cbor_map(
+                cbor!({ 1 => bytes(Sha256::digest(rp.as_bytes())) }).unwrap(),
+            )),
+        )
+    };
+    let begin = credential_management_request(&token, sub, params, true);
+    let next = credential_management_request(&token, sub + 1, None, false);
+    (auth, begin, next)
+}
+
+#[test]
+fn interrupted_management_enumeration_requires_a_new_begin() {
+    for rps in [false, true] {
+        let (mut auth, begin, next) = cm_cursor_fixture(rps);
+        for interruption in [vec![0xff], vec![0x0a], vec![0x04]] {
+            assert_eq!(auth.handle_cbor(&begin)[0], 0);
+            auth.handle_cbor(&interruption);
+            assert_eq!(
+                auth.handle_cbor(&next),
+                error_response(ErrorStatus::NotAllowed)
+            );
+        }
+        assert_eq!(auth.handle_cbor(&begin)[0], 0);
+        auth.pin_uv_auth_token.as_mut().unwrap().issued_at -= Duration::from_secs(601);
+        assert_eq!(
+            auth.handle_cbor(&next),
+            error_response(ErrorStatus::NotAllowed)
+        );
+        std::fs::remove_dir_all(auth.store_dir).unwrap();
+    }
+}
+
 #[test]
 fn credential_management_enumerates_discoverable_credentials_with_permission_token() {
     let mut authenticator = authenticator_with_credentials(
@@ -2198,6 +2251,7 @@ fn authenticator_with_credentials(
         management: None,
         powered_up_at: Instant::now(),
         operation_cancelled: None,
+        operation_deadline: None,
         operation_status: None,
     }
 }

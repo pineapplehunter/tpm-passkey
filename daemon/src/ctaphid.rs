@@ -63,11 +63,15 @@ const CAPABILITY_CBOR: u8 = 0x04;
 const CAPABILITY_NMSG: u8 = 0x08;
 
 const MAX_PAYLOAD_SIZE: usize = (REPORT_SIZE - 7) + 128 * (REPORT_SIZE - 5);
-const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
+// One stalled/abandoned command and one successor; never accumulate HID work.
+const MAX_OUTSTANDING_CBOR: usize = 2;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(100);
 const KEEPALIVE_PROCESSING: u8 = 1;
 
 pub struct PacketHandler {
+    device_created_at: Option<Instant>,
     pending: Option<PendingRequest>,
     processing: Option<ProcessingRequest>,
     allocated_channels: HashSet<u32>,
@@ -75,6 +79,18 @@ pub struct PacketHandler {
     next_transaction_id: u64,
     worker_tx: mpsc::Sender<WorkerCommand>,
     worker_rx: mpsc::Receiver<WorkerResult>,
+    outstanding_cbor: usize,
+    last_cbor_cid: Option<u32>,
+}
+
+impl Drop for PacketHandler {
+    fn drop(&mut self) {
+        if let Some(processing) = &self.processing {
+            processing.cancelled.store(true, Ordering::SeqCst);
+        }
+        // The NV management endpoint may still own a sender.
+        let _ = self.worker_tx.send(WorkerCommand::Shutdown);
+    }
 }
 
 impl Default for PacketHandler {
@@ -94,6 +110,7 @@ struct PendingRequest {
 }
 
 struct ProcessingRequest {
+    deadline: Instant,
     id: u64,
     cid: u32,
     cancelled: Arc<AtomicBool>,
@@ -111,11 +128,15 @@ pub(crate) enum WorkerCommand {
     Cbor {
         id: u64,
         cid: u32,
+        channel_changed: bool,
         payload: Vec<u8>,
+        deadline: Instant,
+        reset_window_open: bool,
         cancelled: Arc<AtomicBool>,
         status: Arc<AtomicU8>,
     },
     CancelState,
+    Shutdown,
     Tpm {
         command: crate::ctap2::TpmCommand,
         response: mpsc::Sender<crate::ctap2::TpmCmdResult>,
@@ -197,21 +218,28 @@ impl PacketHandler {
             let Some(mut authenticator) = init(startup_tx) else {
                 return;
             };
-            let mut assertion_channel = None;
             while let Ok(command) = command_rx.recv() {
                 match command {
                     WorkerCommand::Cbor {
                         id,
                         cid,
+                        channel_changed,
                         payload,
+                        deadline,
+                        reset_window_open,
                         cancelled,
                         status,
                     } => {
-                        if assertion_channel.replace(cid) != Some(cid) {
-                            authenticator.discard_assertion();
+                        if channel_changed {
+                            authenticator.discard_continuations();
                         }
-                        let payload =
-                            authenticator.handle_cbor_controlled(&payload, cancelled, status);
+                        let payload = authenticator.handle_cbor_controlled(
+                            &payload,
+                            cancelled,
+                            status,
+                            reset_window_open,
+                            deadline,
+                        );
                         if result_tx.send(WorkerResult { id, cid, payload }).is_err() {
                             break;
                         }
@@ -232,10 +260,11 @@ impl PacketHandler {
                         };
                         let _ = reply.send(result);
                     }
+                    WorkerCommand::Shutdown => break,
                     WorkerCommand::CancelState => authenticator.cancel_pending(),
                     WorkerCommand::Tpm { command, response } => {
                         // Management can change a credential's authorization policy.
-                        authenticator.discard_assertion();
+                        authenticator.discard_continuations();
                         let result = authenticator.handle_tpm_command(command).map_err(|error| {
                             crate::management::ManagementError::from_report(&error)
                         });
@@ -246,6 +275,7 @@ impl PacketHandler {
         });
 
         Self {
+            device_created_at: None,
             pending: None,
             processing: None,
             allocated_channels: HashSet::new(),
@@ -253,6 +283,8 @@ impl PacketHandler {
             next_transaction_id: 1,
             worker_tx,
             worker_rx,
+            outstanding_cbor: 0,
+            last_cbor_cid: None,
         }
     }
 
@@ -270,7 +302,30 @@ impl PacketHandler {
         }
     }
 
-    pub fn handle_packet(&mut self, report: &[u8]) -> Option<PacketOutcome> {
+    /// Bind this handler to one successful UHID creation. Neither INIT nor
+    /// reopening the same HID device starts another reset window.
+    pub fn device_created(&mut self, at: Instant) {
+        self.device_created_at.get_or_insert(at);
+    }
+
+    /// Expire the previous transaction before interpreting the incoming CID.
+    /// A packet may therefore yield both a timeout and its own response.
+    pub fn receive_at(
+        &mut self,
+        report: &[u8],
+        now: Instant,
+    ) -> impl Iterator<Item = PacketOutcome> {
+        let expired = self.expire_at(now).map(PacketOutcome::Response);
+        expired
+            .into_iter()
+            .chain(self.handle_packet_at(report, now))
+    }
+
+    fn handle_packet(&mut self, report: &[u8]) -> Option<PacketOutcome> {
+        self.handle_packet_at(report, Instant::now())
+    }
+
+    fn handle_packet_at(&mut self, report: &[u8], received_at: Instant) -> Option<PacketOutcome> {
         if report.len() != REPORT_SIZE {
             return None;
         }
@@ -279,9 +334,9 @@ impl PacketHandler {
         let packet_type = report[4];
 
         if packet_type & TYPE_INIT != 0 {
-            self.handle_init_packet(cid, packet_type & !TYPE_INIT, report)
+            self.handle_init_packet(cid, packet_type & !TYPE_INIT, report, received_at)
         } else {
-            self.handle_continuation_packet(cid, packet_type, report)
+            self.handle_continuation_packet(cid, packet_type, report, received_at)
         }
     }
 
@@ -290,6 +345,7 @@ impl PacketHandler {
         cid: u32,
         command_id: u8,
         report: &[u8],
+        received_at: Instant,
     ) -> Option<PacketOutcome> {
         let payload_len = u16::from_be_bytes([report[5], report[6]]) as usize;
         let Some(command) = CtapHidCommand::from_byte(command_id) else {
@@ -316,12 +372,12 @@ impl PacketHandler {
             return Some(PacketOutcome::Response(error(cid, CtapHidError::Length)));
         }
         if command == CtapHidCommand::Init && self.active_cid() == Some(cid) {
-            self.abort_transaction();
+            self.abort_transaction(cid);
         } else if self.active_cid().is_some() {
             return Some(PacketOutcome::Response(error(cid, CtapHidError::Busy)));
         } else if command == CtapHidCommand::Init && cid != BROADCAST_CID {
-            // INIT also discards buffered authenticator state on an idle CID.
-            self.abort_transaction();
+            // Resynchronize only the named CID, including an idle ceremony.
+            self.clear_worker_state(cid);
         }
 
         let first_len = payload_len.min(REPORT_SIZE - 7);
@@ -329,7 +385,7 @@ impl PacketHandler {
         payload.extend_from_slice(&report[7..7 + first_len]);
 
         if payload.len() == payload_len {
-            return Some(self.dispatch(cid, command, &payload));
+            return Some(self.dispatch(cid, command, &payload, received_at, received_at));
         }
 
         self.pending = Some(PendingRequest {
@@ -338,7 +394,7 @@ impl PacketHandler {
             expected_len: payload_len,
             payload,
             next_sequence: 0,
-            started_at: Instant::now(),
+            started_at: received_at,
         });
         Some(PacketOutcome::NeedMore)
     }
@@ -348,6 +404,7 @@ impl PacketHandler {
         cid: u32,
         sequence: u8,
         report: &[u8],
+        received_at: Instant,
     ) -> Option<PacketOutcome> {
         // Continuations without a matching initialization packet are spurious,
         // even if their CID was never allocated (CTAP §11.2.5.4).
@@ -368,14 +425,27 @@ impl PacketHandler {
 
         if pending.payload.len() == pending.expected_len {
             let pending = self.pending.take().expect("pending request");
-            Some(self.dispatch(pending.cid, pending.command, &pending.payload))
+            Some(self.dispatch(
+                pending.cid,
+                pending.command,
+                &pending.payload,
+                pending.started_at,
+                received_at,
+            ))
         } else {
             pending.next_sequence += 1;
             Some(PacketOutcome::NeedMore)
         }
     }
 
-    fn dispatch(&mut self, cid: u32, command: CtapHidCommand, payload: &[u8]) -> PacketOutcome {
+    fn dispatch(
+        &mut self,
+        cid: u32,
+        command: CtapHidCommand,
+        payload: &[u8],
+        started_at: Instant,
+        received_at: Instant,
+    ) -> PacketOutcome {
         log::debug!(
             "ctaphid request cid={cid:#010x} command={} payload_len={}",
             command_name(command),
@@ -407,7 +477,14 @@ impl PacketHandler {
             // There is no visible/audible identification mechanism. Do not
             // advertise or acknowledge this optional command as implemented.
             CtapHidCommand::Wink => error(cid, CtapHidError::Command),
-            CtapHidCommand::Cbor => return self.queue_cbor(cid, payload),
+            CtapHidCommand::Cbor => {
+                return self.queue_cbor(
+                    cid,
+                    payload,
+                    received_at,
+                    started_at + TRANSACTION_TIMEOUT,
+                );
+            }
             CtapHidCommand::Cancel => return self.cancel(cid, payload.len()),
             CtapHidCommand::Keepalive | CtapHidCommand::Error => error(cid, CtapHidError::Command),
         };
@@ -431,12 +508,20 @@ impl PacketHandler {
         }
     }
 
-    fn abort_transaction(&mut self) {
+    fn abort_transaction(&mut self, cid: u32) {
         self.pending = None;
         if let Some(processing) = self.processing.take() {
             processing.cancelled.store(true, Ordering::SeqCst);
         }
-        let _ = self.worker_tx.send(WorkerCommand::CancelState);
+        self.clear_worker_state(cid);
+    }
+
+    fn clear_worker_state(&mut self, cid: u32) {
+        // FIFO fence before the next CBOR. Duplicate INIT/CANCEL needs no new work.
+        if self.last_cbor_cid == Some(cid) {
+            let _ = self.worker_tx.send(WorkerCommand::CancelState);
+            self.last_cbor_cid = None;
+        }
     }
 
     fn cancel(&mut self, cid: u32, payload_len: usize) -> PacketOutcome {
@@ -459,15 +544,24 @@ impl PacketHandler {
             .filter(|processing| processing.cid == cid)
         {
             processing.cancelled.store(true, Ordering::SeqCst);
-            let _ = self.worker_tx.send(WorkerCommand::CancelState);
+            self.clear_worker_state(cid);
         }
         PacketOutcome::Ignored
     }
 
-    fn queue_cbor(&mut self, cid: u32, payload: &[u8]) -> PacketOutcome {
+    fn queue_cbor(
+        &mut self,
+        cid: u32,
+        payload: &[u8],
+        received_at: Instant,
+        deadline: Instant,
+    ) -> PacketOutcome {
         // A CBOR transport request includes at least the CTAP command byte.
         if payload.is_empty() {
             return PacketOutcome::Response(error(cid, CtapHidError::Length));
+        }
+        if self.outstanding_cbor >= MAX_OUTSTANDING_CBOR {
+            return PacketOutcome::Response(error(cid, CtapHidError::Busy));
         }
         let id = self.next_transaction_id;
         self.next_transaction_id = self.next_transaction_id.wrapping_add(1).max(1);
@@ -478,7 +572,12 @@ impl PacketHandler {
             .send(WorkerCommand::Cbor {
                 id,
                 cid,
+                channel_changed: self.last_cbor_cid != Some(cid),
                 payload: payload.to_vec(),
+                deadline,
+                reset_window_open: self
+                    .device_created_at
+                    .is_some_and(|start| ctap2::in_reset_window(start, received_at)),
                 cancelled: cancelled.clone(),
                 status: status.clone(),
             })
@@ -486,7 +585,10 @@ impl PacketHandler {
         {
             return PacketOutcome::Response(error(cid, CtapHidError::Other));
         }
+        self.outstanding_cbor += 1;
+        self.last_cbor_cid = Some(cid);
         self.processing = Some(ProcessingRequest {
+            deadline,
             id,
             cid,
             cancelled,
@@ -497,17 +599,43 @@ impl PacketHandler {
         PacketOutcome::Processing
     }
 
-    pub fn poll(&mut self) -> Option<PacketOutcome> {
+    fn expire_at(&mut self, now: Instant) -> Option<Response> {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.started_at.elapsed() >= TRANSACTION_TIMEOUT)
+            .is_some_and(|p| now >= p.started_at + ASSEMBLY_TIMEOUT)
         {
-            let cid = self.pending.take().expect("timed-out request").cid;
-            return Some(PacketOutcome::Response(error(cid, CtapHidError::Timeout)));
+            return Some(error(self.pending.take()?.cid, CtapHidError::Timeout));
         }
+        if let Some(p) = &self.processing
+            && now >= p.deadline
+        {
+            let cid = p.cid;
+            self.abort_transaction(cid);
+            return Some(error(cid, CtapHidError::Timeout));
+        }
+        None
+    }
 
-        while let Ok(result) = self.worker_rx.try_recv() {
+    pub fn poll(&mut self) -> color_eyre::Result<Option<PacketOutcome>> {
+        let now = loop {
+            let result = self.worker_rx.try_recv();
+            if result.is_ok() {
+                self.outstanding_cbor -= 1;
+            }
+            // Sample the deadline *after* observing the result, before accepting
+            // it or issuing another keepalive. Expiry wins even with a ready result.
+            let now = Instant::now();
+            if let Some(response) = self.expire_at(now) {
+                return Ok(Some(PacketOutcome::Response(response)));
+            }
+            let result = match result {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break now,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    color_eyre::eyre::bail!("authenticator worker stopped")
+                }
+            };
             if let Some(processing) = self
                 .processing
                 .as_ref()
@@ -519,28 +647,30 @@ impl PacketHandler {
                     result.payload
                 };
                 self.processing = None;
-                return Some(PacketOutcome::Response(Response {
+                return Ok(Some(PacketOutcome::Response(Response {
                     cid: result.cid,
                     command: CtapHidCommand::Cbor,
                     payload,
-                }));
+                })));
             }
-        }
+        };
 
-        let processing = self.processing.as_mut()?;
+        let Some(processing) = self.processing.as_mut() else {
+            return Ok(None);
+        };
         let status = processing.status.load(Ordering::SeqCst);
         if status != processing.last_keepalive_status
-            || processing.last_keepalive.elapsed() >= KEEPALIVE_INTERVAL
+            || now.saturating_duration_since(processing.last_keepalive) >= KEEPALIVE_INTERVAL
         {
-            processing.last_keepalive = Instant::now();
+            processing.last_keepalive = now;
             processing.last_keepalive_status = status;
-            return Some(PacketOutcome::Response(Response {
+            return Ok(Some(PacketOutcome::Response(Response {
                 cid: processing.cid,
                 command: CtapHidCommand::Keepalive,
                 payload: vec![status],
-            }));
+            })));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -694,6 +824,129 @@ mod tests {
         assert_eq!(&response.payload[8..12], &1u32.to_be_bytes());
         assert_eq!(response.payload[12], 2);
         assert_eq!(response.payload[16], CAPABILITY_CBOR | CAPABILITY_NMSG);
+    }
+
+    #[test]
+    fn reset_window_uses_receipt_before_worker_queue_delay() {
+        for (millis, expected) in [(9_999, 0x27), (10_001, 0x30)] {
+            let (release, gate) = mpsc::channel();
+            let store =
+                std::env::temp_dir().join(format!("ctaphid-reset-{}-{millis}", std::process::id()));
+            let dir = store.clone();
+            let mut handler = PacketHandler::spawn(move |_| {
+                gate.recv().ok()?;
+                // A timely request still needs consent: SystemApproval refuses.
+                Some(ctap2::Authenticator::new(dir, None))
+            });
+            let start = Instant::now() - Duration::from_secs(20);
+            handler.device_created(start);
+            let cid = allocate_channel(&mut handler);
+            let reset = command_packet(cid, CtapHidCommand::Cbor, &[0x07]);
+            // Resynchronize while a timely reset is still queued. Cancellation
+            // must reach that transaction only, not donate its window to the next.
+            handler.handle_packet_at(&reset, start + Duration::from_secs(1));
+            let init = command_packet(cid, CtapHidCommand::Init, b"12345678");
+            handler.handle_packet_at(&init, start + Duration::from_secs(2));
+            let receipt = start + Duration::from_millis(millis);
+            assert_eq!(
+                handler.handle_packet_at(&reset, receipt),
+                Some(PacketOutcome::Processing)
+            );
+            // Dispatch happens after the window, on a newly constructed worker.
+            release.send(()).unwrap();
+            assert_eq!(
+                handler
+                    .worker_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .payload,
+                [0x2d]
+            );
+            assert_eq!(
+                handler
+                    .worker_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .payload,
+                [expected]
+            );
+            drop(handler);
+            let _ = std::fs::remove_dir_all(store);
+        }
+    }
+
+    #[test]
+    fn reset_window_belongs_only_to_completed_cbor_messages() {
+        let mut handler = PacketHandler::default();
+        let (tx, rx) = mpsc::channel();
+        handler.worker_tx = tx;
+        let start = Instant::now();
+        let early = start + Duration::from_millis(9999);
+        let late = start + Duration::from_millis(10001);
+        let cid = allocate_channel(&mut handler);
+        let reset = command_packet(cid, CtapHidCommand::Cbor, &[7]);
+        handler.handle_packet_at(&reset, early);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::Cbor {
+                reset_window_open: false,
+                ..
+            })
+        ));
+        handler.abort_transaction(cid);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::CancelState)));
+
+        handler.device_created(start);
+        handler.device_created(early); // cannot extend this enumeration
+        let first = command_packet(cid, CtapHidCommand::Cbor, &[7; REPORT_SIZE]);
+        let mut continuation = [0; REPORT_SIZE];
+        continuation[..4].copy_from_slice(&cid.to_be_bytes());
+        handler.handle_packet_at(&command_packet(cid, CtapHidCommand::Cbor, &[]), early);
+        handler.handle_packet_at(
+            &command_packet(BROADCAST_CID, CtapHidCommand::Cbor, &[7]),
+            early,
+        );
+        handler.handle_packet_at(&continuation, early);
+        handler.handle_packet_at(&first, early);
+        handler.handle_packet_at(&reset, early); // busy
+        assert!(rx.try_recv().is_err());
+        handler.handle_packet_at(&continuation, late);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::Cbor {
+                reset_window_open: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn shutdown_cancels_queued_cbor_even_with_another_sender_alive() {
+        let mut handler = PacketHandler::default();
+        let (tx, rx) = mpsc::channel();
+        handler.worker_tx = tx.clone();
+        let cid = allocate_channel(&mut handler);
+        handler.handle_packet(&command_packet(cid, CtapHidCommand::Cbor, &[7]));
+        drop(handler);
+        let Ok(WorkerCommand::Cbor { cancelled, .. }) = rx.try_recv() else {
+            panic!("expected CBOR");
+        };
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Shutdown)));
+        drop(tx);
+    }
+
+    #[test]
+    fn worker_initialization_failure_is_reported() {
+        let mut handler = PacketHandler::spawn(|_| None);
+        // Wait for the worker's result sender (not merely init) to drop.
+        assert!(
+            handler
+                .worker_rx
+                .recv_timeout(Duration::from_secs(5))
+                .is_err_and(|e| e == mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(handler.poll().is_err());
     }
 
     #[test]
@@ -854,13 +1107,198 @@ mod tests {
             .pending
             .as_mut()
             .expect("pending request")
-            .started_at = Instant::now() - TRANSACTION_TIMEOUT;
+            .started_at = Instant::now() - ASSEMBLY_TIMEOUT;
 
-        let Some(PacketOutcome::Response(response)) = handler.poll() else {
+        let Some(PacketOutcome::Response(response)) = handler.poll().unwrap() else {
             panic!("expected timeout response");
         };
         assert_error(response, cid, CtapHidError::Timeout);
         assert!(handler.pending.is_none());
+    }
+
+    #[test]
+    fn timeout_releases_channel_while_old_worker_is_still_running() {
+        struct DelayedSelection(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl crate::approval::UserApproval for DelayedSelection {
+            fn approve(&self, _: &str) -> bool {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                true
+            }
+        }
+        let (entered, waiting) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("ctaphid-timeout-{}", std::process::id()));
+        let mut handler = PacketHandler::new_with_user_approval(
+            dir.clone(),
+            None,
+            Box::new(DelayedSelection(entered, gate)),
+        );
+        let a = allocate_channel(&mut handler);
+        let b = allocate_channel(&mut handler);
+        let first = Instant::now();
+        let selection = command_packet(
+            a,
+            CtapHidCommand::Cbor,
+            &[ctap2::Ctap2Command::Selection.into()],
+        );
+        assert_eq!(
+            handler.handle_packet_at(&selection, first),
+            Some(PacketOutcome::Processing)
+        );
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let at = first + TRANSACTION_TIMEOUT;
+        let ping = command_packet(b, CtapHidCommand::Ping, b"ready");
+        assert_eq!(
+            handler.receive_at(&ping, at).collect::<Vec<_>>(),
+            [
+                PacketOutcome::Response(error(a, CtapHidError::Timeout)),
+                PacketOutcome::Response(Response {
+                    cid: b,
+                    command: CtapHidCommand::Ping,
+                    payload: b"ready".to_vec()
+                }),
+            ]
+        );
+        let info = command_packet(
+            b,
+            CtapHidCommand::Cbor,
+            &[ctap2::Ctap2Command::GetInfo.into()],
+        );
+        assert_eq!(
+            handler.receive_at(&info, at).collect::<Vec<_>>(),
+            [PacketOutcome::Processing]
+        );
+        release.send(()).unwrap();
+        let response = wait_cbor(&mut handler);
+        assert_eq!(response.cid, b);
+        assert_eq!(response.payload[0], 0);
+        assert!(response.payload.len() > 1); // GetInfo, not the late Selection.
+        assert!(handler.poll().unwrap().is_none());
+        drop(handler);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_skips_expired_cbor_before_transport_poll() {
+        struct NoPrompt;
+        impl crate::approval::UserApproval for NoPrompt {
+            fn approve(&self, _: &str) -> bool {
+                panic!("expired queued Selection requested approval");
+            }
+            fn approve_context_controlled(
+                &self,
+                _: &tpm_passkey_protocol::ApprovalContext,
+                _: &crate::approval::ApprovalControl,
+            ) -> crate::approval::ApprovalOutcome {
+                panic!("expired queued Selection entered the approval provider");
+            }
+        }
+        let (release, gate) = mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("ctaphid-queued-{}", std::process::id()));
+        let store = dir.clone();
+        let mut handler = PacketHandler::spawn(move |_| {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Some(ctap2::Authenticator::new_with_approval(
+                store,
+                None,
+                Box::new(NoPrompt),
+            ))
+        });
+        let cid = allocate_channel(&mut handler);
+        let selection = command_packet(
+            cid,
+            CtapHidCommand::Cbor,
+            &[ctap2::Ctap2Command::Selection.into()],
+        );
+        let start = Instant::now() - TRANSACTION_TIMEOUT;
+        assert_eq!(
+            handler.handle_packet_at(&selection, start),
+            Some(PacketOutcome::Processing)
+        );
+        release.send(()).unwrap();
+        let result = handler
+            .worker_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(result.payload, [0x2d]);
+        // Even when a completion is ready before the next poll, timeout wins.
+        let (tx, rx) = mpsc::channel();
+        handler.worker_rx = rx;
+        tx.send(result).unwrap();
+        assert_eq!(
+            handler.poll().unwrap(),
+            Some(PacketOutcome::Response(error(cid, CtapHidError::Timeout)))
+        );
+        assert!(handler.poll().unwrap().is_none());
+        drop(handler);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn wait_cbor(handler: &mut PacketHandler) -> Response {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(PacketOutcome::Response(response)) = handler.poll().unwrap()
+                && response.command == CtapHidCommand::Cbor
+            {
+                return response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not become responsive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn fragments_share_total_budget_and_stalled_worker_queue_is_bounded() {
+        let mut handler = PacketHandler::default();
+        let cid = allocate_channel(&mut handler);
+        let (tx, commands) = mpsc::channel();
+        handler.worker_tx = tx; // Never consume worker commands until the end.
+        let first = Instant::now();
+        let packets = encode_message(cid, CtapHidCommand::Cbor, &[0; REPORT_SIZE]);
+        assert_eq!(
+            handler.receive_at(&packets[0], first).collect::<Vec<_>>(),
+            [PacketOutcome::NeedMore]
+        );
+        assert_eq!(
+            handler
+                .receive_at(&packets[1], first + ASSEMBLY_TIMEOUT / 2)
+                .collect::<Vec<_>>(),
+            [PacketOutcome::Processing]
+        );
+        let next = command_packet(cid, CtapHidCommand::Cbor, &[4]);
+        let timeout = PacketOutcome::Response(error(cid, CtapHidError::Timeout));
+        assert_eq!(
+            handler
+                .receive_at(&next, first + TRANSACTION_TIMEOUT)
+                .collect::<Vec<_>>(),
+            [timeout.clone(), PacketOutcome::Processing]
+        );
+        assert_eq!(
+            handler
+                .receive_at(&next, first + 2 * TRANSACTION_TIMEOUT)
+                .collect::<Vec<_>>(),
+            [
+                timeout,
+                PacketOutcome::Response(error(cid, CtapHidError::Busy))
+            ]
+        );
+        let init = command_packet(cid, CtapHidCommand::Init, b"12345678");
+        for _ in 0..10 {
+            assert!(matches!(
+                handler
+                    .receive_at(&init, first + 2 * TRANSACTION_TIMEOUT)
+                    .next(),
+                Some(PacketOutcome::Response(Response {
+                    command: CtapHidCommand::Init,
+                    ..
+                }))
+            ));
+        }
+        assert_eq!(commands.try_iter().count(), 4); // Two requests, each followed by one state clear.
     }
 
     struct PendingApproval;
@@ -907,7 +1345,7 @@ mod tests {
         );
 
         thread::sleep(KEEPALIVE_INTERVAL + Duration::from_millis(20));
-        let Some(PacketOutcome::Response(keepalive)) = handler.poll() else {
+        let Some(PacketOutcome::Response(keepalive)) = handler.poll().unwrap() else {
             panic!("expected keepalive");
         };
         assert_eq!(keepalive.command, CtapHidCommand::Keepalive);
@@ -916,21 +1354,6 @@ mod tests {
         let cancel = command_packet(cid, CtapHidCommand::Cancel, b"");
         assert_eq!(handler.handle_packet(&cancel), Some(PacketOutcome::Ignored));
 
-        fn wait_cbor(handler: &mut PacketHandler) -> Response {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                if let Some(PacketOutcome::Response(response)) = handler.poll()
-                    && response.command == CtapHidCommand::Cbor
-                {
-                    return response;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "worker did not become responsive"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
         let cancelled = wait_cbor(&mut handler);
         assert_eq!(cancelled.payload, vec![0x2d]);
         // CANCEL must actually free the worker for a subsequent transaction.
@@ -964,6 +1387,7 @@ mod tests {
         let cid = allocate_channel(&mut handler);
         let status = Arc::new(AtomicU8::new(KEEPALIVE_PROCESSING));
         handler.processing = Some(ProcessingRequest {
+            deadline: Instant::now() + TRANSACTION_TIMEOUT,
             id: 1,
             cid,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -971,16 +1395,16 @@ mod tests {
             last_keepalive: Instant::now(),
             last_keepalive_status: KEEPALIVE_PROCESSING,
         });
-        assert!(handler.poll().is_none());
+        assert!(handler.poll().unwrap().is_none());
         status.store(2, Ordering::SeqCst);
-        let Some(PacketOutcome::Response(response)) = handler.poll() else {
+        let Some(PacketOutcome::Response(response)) = handler.poll().unwrap() else {
             panic!("expected status-change keepalive");
         };
         assert_eq!(response.command, CtapHidCommand::Keepalive);
         assert_eq!(response.payload, vec![2]);
-        assert!(handler.poll().is_none());
+        assert!(handler.poll().unwrap().is_none());
         status.store(KEEPALIVE_PROCESSING, Ordering::SeqCst);
-        let Some(PacketOutcome::Response(response)) = handler.poll() else {
+        let Some(PacketOutcome::Response(response)) = handler.poll().unwrap() else {
             panic!("expected return-to-processing keepalive");
         };
         assert_eq!(response.payload, vec![KEEPALIVE_PROCESSING]);
@@ -1023,6 +1447,7 @@ mod tests {
         let cid = allocate_channel(&mut handler);
         let cancelled = Arc::new(AtomicBool::new(false));
         handler.processing = Some(ProcessingRequest {
+            deadline: Instant::now() + TRANSACTION_TIMEOUT,
             id: 1,
             cid,
             cancelled: cancelled.clone(),
@@ -1036,17 +1461,41 @@ mod tests {
     }
 
     #[test]
-    fn idle_init_discards_authenticator_state() {
-        let mut handler = PacketHandler::default();
-        let cid = allocate_channel(&mut handler);
-        let (tx, rx) = mpsc::channel();
-        handler.worker_tx = tx;
-        let packet = command_packet(cid, CtapHidCommand::Init, b"12345678");
-        let Some(PacketOutcome::Response(response)) = handler.handle_packet(&packet) else {
-            panic!("expected INIT response");
-        };
-        assert_eq!(response.command, CtapHidCommand::Init);
-        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::CancelState)));
+    fn cm_cursors_follow_the_cbor_channel() {
+        fn cbor(handler: &mut PacketHandler, cid: u32, payload: &[u8]) -> Vec<u8> {
+            for packet in encode_message(cid, CtapHidCommand::Cbor, payload) {
+                assert!(matches!(
+                    handler.handle_packet(&packet),
+                    Some(PacketOutcome::NeedMore | PacketOutcome::Processing)
+                ));
+            }
+            wait_cbor(handler).payload
+        }
+        for rps in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let mut handler = PacketHandler::spawn(move |_| {
+                let (auth, begin, next) = ctap2::tests::cm_cursor_fixture(rps);
+                tx.send((begin, next)).unwrap();
+                Some(auth)
+            });
+            let (begin, next) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let first = allocate_channel(&mut handler);
+            assert_eq!(cbor(&mut handler, first, &begin)[0], 0);
+            let other = allocate_channel(&mut handler);
+            let init = command_packet(other, CtapHidCommand::Init, b"12345678");
+            let cancel = command_packet(other, CtapHidCommand::Cancel, b"");
+            handler.handle_packet(&init);
+            assert_eq!(handler.handle_packet(&cancel), Some(PacketOutcome::Ignored));
+            assert_eq!(cbor(&mut handler, first, &next)[0], 0);
+
+            assert_eq!(cbor(&mut handler, first, &begin)[0], 0);
+            assert_eq!(cbor(&mut handler, other, &next), [0x30]); // NOT_ALLOWED
+            assert_eq!(cbor(&mut handler, other, &begin)[0], 0); // token still valid
+            assert_eq!(cbor(&mut handler, other, &next)[0], 0);
+            assert_eq!(cbor(&mut handler, other, &begin)[0], 0);
+            handler.handle_packet(&init);
+            assert_eq!(cbor(&mut handler, other, &next), [0x30]);
+        }
     }
 
     #[test]

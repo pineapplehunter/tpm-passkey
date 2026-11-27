@@ -5,7 +5,13 @@ use color_eyre::{
     eyre::{WrapErr, bail},
 };
 use nv_installation::NvOptions;
-use std::{env, path::PathBuf, sync::mpsc, thread, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use tpm_passkey::{bus, ctaphid, hid, store, tpm};
 use uhid_virt::{OutputEvent, StreamError, UHIDDevice};
 
@@ -93,6 +99,7 @@ fn run_daemon(args: Cli) -> Result<()> {
     };
     let mut device = UHIDDevice::create_with_path(hid::create_params(), &args.uhid_path)
         .wrap_err_with(|| format!("opening UHID device {}", args.uhid_path.display()))?;
+    ctaphid.device_created(Instant::now());
     log::info!("created virtual FIDO HID device; waiting for host reports");
     loop {
         if !approval.healthy() {
@@ -101,7 +108,7 @@ fn run_daemon(args: Cli) -> Result<()> {
         if let Some((command, resp_tx)) = tpm_cmd_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             ctaphid.queue_tpm_command(command, resp_tx);
         }
-        if let Some(ctaphid::PacketOutcome::Response(response)) = ctaphid.poll() {
+        if let Some(ctaphid::PacketOutcome::Response(response)) = ctaphid.poll()? {
             for packet in response.packets() {
                 device
                     .write(&packet)
@@ -110,6 +117,7 @@ fn run_daemon(args: Cli) -> Result<()> {
         }
         match device.read() {
             Ok(OutputEvent::Output { data }) => {
+                let received_at = Instant::now();
                 let Some((report, has_report_id_prefix)) = normalize_host_report(&data) else {
                     log::warn!("host -> authenticator: invalid-size len={}", data.len());
                     continue;
@@ -123,9 +131,10 @@ fn run_daemon(args: Cli) -> Result<()> {
                         ""
                     }
                 );
-                if let Some(ctaphid::PacketOutcome::Response(response)) =
-                    ctaphid.handle_packet(report)
-                {
+                for outcome in ctaphid.receive_at(report, received_at) {
+                    let ctaphid::PacketOutcome::Response(response) = outcome else {
+                        continue;
+                    };
                     for packet in response.packets() {
                         device
                             .write(&packet)
@@ -134,7 +143,7 @@ fn run_daemon(args: Cli) -> Result<()> {
                 }
             }
             Ok(OutputEvent::Start { .. }) => log::info!("uhid lifecycle event=start"),
-            Ok(OutputEvent::Stop) => log::info!("uhid lifecycle event=stop"),
+            Ok(OutputEvent::Stop) => bail!("virtual UHID device stopped"),
             Ok(OutputEvent::Open) => log::info!("uhid lifecycle event=open"),
             Ok(OutputEvent::Close) => log::info!("uhid lifecycle event=close"),
             Ok(OutputEvent::GetReport { id, .. }) => {

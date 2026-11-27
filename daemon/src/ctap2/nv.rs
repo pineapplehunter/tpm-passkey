@@ -77,6 +77,7 @@ impl Authenticator {
             management: None,
             powered_up_at: Instant::now(),
             operation_cancelled: None,
+            operation_deadline: None,
             operation_status: None,
         })
     }
@@ -124,8 +125,7 @@ impl Authenticator {
         })
     }
 
-    pub(super) fn handle_nv_cbor(&mut self, payload: &[u8]) -> Vec<u8> {
-        let received_at = Instant::now();
+    pub(super) fn handle_nv_cbor(&mut self, payload: &[u8], reset_window_open: bool) -> Vec<u8> {
         let response = match self.with_nv(|n, t| {
             let (status, stamp, creds) = n.namespace.read_with_pin_status(t, |status, c| {
                 Ok((status, stamp(c)?, c.credentials.clone()))
@@ -144,7 +144,7 @@ impl Authenticator {
                     self.cancel_pending();
                 }
                 self.credentials = creds.into_iter().map(Credential::from).collect();
-                self.dispatch_cbor(payload, received_at)
+                self.dispatch_cbor(payload, reset_window_open)
             }
             Err(e) => error_response(e),
         };
@@ -213,11 +213,13 @@ impl Authenticator {
         // and cancellation. Compare against that command's original generation.
         self.cancel_pending();
         let cancelled = self.operation_cancelled.clone();
+        let deadline = self.operation_deadline;
         self.with_nv(|n, t| {
             let (index, id) = n.namespace.selector();
             let g = t.begin_pin_nv_reset(index, &id, n.status.generation, || {
                 ensure!(
-                    !cancelled.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)),
+                    !cancelled.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+                        && !deadline.is_some_and(|d| Instant::now() >= d),
                     "reset cancelled"
                 );
                 Ok(())
