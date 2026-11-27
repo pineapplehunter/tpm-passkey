@@ -51,6 +51,9 @@ rustPlatform.buildRustPackage {
     # Requires a fresh external simulator started by daemon/tests/swtpm-cred-random.sh.
     "--skip"
     "tpm::sealed::swtpm_sealed_cred_random"
+    # Cold-boots the same disposable swtpm across phases in swtpm-pin-nv.sh.
+    "--skip"
+    "tpm::pin_nv::tests::swtpm_pin_nv"
   ];
   nativeCheckInputs = lib.optionals (component == "daemon") [ dbus ];
   env.SQLX_OFFLINE = "true";

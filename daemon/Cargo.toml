@@ -22,13 +22,13 @@ env_logger.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-hmac.workspace = true
+hmac = { workspace = true, features = ["zeroize"] }
 libc.workspace = true
 log.workspace = true
 p256.workspace = true
 pbkdf2.workspace = true
 serde.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["zeroize"] }
 sqlx.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tpm-passkey-protocol.workspace = true

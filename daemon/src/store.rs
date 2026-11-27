@@ -28,6 +28,7 @@ use crate::{
     tpm,
 };
 
+pub mod nv_namespace;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const DEV_STORE_DIR: &str = ".tpm-passkey-store";
@@ -80,7 +81,7 @@ pub struct StoredCredentialSummary {
     pub policy_selection: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCtap2Credential {
     pub id: Vec<u8>,
     pub rp_id: String,
@@ -98,7 +99,7 @@ pub struct StoredCtap2Credential {
     pub integrity_mac: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPcrPolicy {
     pub selection: String,
     pub digest: Vec<u8>,
@@ -119,7 +120,7 @@ impl StoredPcrPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMigrationAuthority {
     pub label: Option<String>,
     pub encrypted_auth: MigrationEnvelope,
@@ -128,7 +129,7 @@ pub struct StoredMigrationAuthority {
     pub used_count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTpmKey {
     pub private: Vec<u8>,
     pub public: Vec<u8>,
@@ -510,6 +511,7 @@ fn migration_config_mac(key: &[u8; 32], config: &MigrationConfig) -> Result<Vec<
 /// Rotate all encrypted authorization values and their unlock configuration
 /// together. A missing slot or failed write rolls back the entire change.
 async fn load_credential_summaries_async(dir: &Path) -> Result<Vec<StoredCredentialSummary>> {
+    nv_namespace::reject_marked_directory(dir)?;
     let database_path = credentials_database_path_in_dir(dir);
     if !database_path.exists() {
         return Ok(Vec::new());
@@ -548,6 +550,7 @@ async fn load_credential_summaries_async(dir: &Path) -> Result<Vec<StoredCredent
 }
 
 async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Credential>> {
+    nv_namespace::reject_marked_directory(dir)?;
     let database_path = credentials_database_path_in_dir(dir);
     if !database_path.exists() {
         return Ok(Vec::new());
@@ -917,6 +920,7 @@ async fn delete_ctap2_credential_async(dir: &Path, credential_id: &[u8]) -> Resu
 }
 
 async fn load_client_pin_state_async(dir: &Path) -> Result<Option<StoredClientPinState>> {
+    nv_namespace::reject_marked_directory(dir)?;
     let database_path = credentials_database_path_in_dir(dir);
     if !database_path.exists() {
         return Ok(None);
@@ -998,6 +1002,7 @@ async fn delete_client_pin_state_async(dir: &Path) -> Result<()> {
 }
 
 async fn open_database(dir: &Path) -> Result<SqlitePool> {
+    nv_namespace::reject_marked_directory(dir)?;
     fs::create_dir_all(dir).wrap_err_with(|| format!("creating {}", dir.display()))?;
     let database_path = credentials_database_path_in_dir(dir);
     let database_url = format!("sqlite://{}", database_path.display());
@@ -1016,6 +1021,8 @@ async fn open_database(dir: &Path) -> Result<SqlitePool> {
             )
         })?;
 
+    // Never migrate or interpret an NV-only database as a legacy store.
+    nv_namespace::reject_nv_database(&pool).await?;
     // This introspects migration metadata, which does not exist in a fresh DB.
     let has_history: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",

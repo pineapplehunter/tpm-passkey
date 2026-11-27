@@ -35,6 +35,7 @@ use tss_esapi::{
     utils::{self, PublicKey},
 };
 use zeroize::Zeroizing;
+pub mod pin_nv;
 mod sealed;
 pub use sealed::SealedCredRandom;
 #[derive(Debug, Clone, PartialEq, Eq)]

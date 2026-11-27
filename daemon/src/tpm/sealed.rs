@@ -6,7 +6,7 @@ use tss_esapi::{
 };
 
 /// Persist as one integrity-protected record alongside the signing key. Contains no plaintext.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedCredRandom {
     pub version: u32,
     pub signing_key_name: Vec<u8>,
