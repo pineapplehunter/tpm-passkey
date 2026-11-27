@@ -1,5 +1,7 @@
 //! Privileged management dispatch. The only public transport is the system bus;
 //! there is deliberately no legacy Unix socket listener or client bypass.
+#[cfg(test)]
+pub(crate) mod nv_tests;
 mod service;
 
 /// Fixed, nonsecret diagnostics. Never forward database, TPM or crypto reports
@@ -42,7 +44,7 @@ impl ManagementError {
             .unwrap_or(Self::Failed)
     }
 }
-pub(crate) use service::dispatch_until;
+pub(crate) use service::{dispatch_nv_until, dispatch_until};
 pub use tpm_passkey_protocol::{
     CredentialTarget, DefaultPcrPolicyChange, ManagementRequest, ManagementResponse, value_get,
 };

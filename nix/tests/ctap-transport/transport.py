@@ -18,7 +18,7 @@ try:
         payload = os.urandom(size)
         assert device.call(CTAPHID.PING, payload) == payload
     info = Ctap2(device).info
-    assert {"FIDO_2_0", "FIDO_2_1"}.issubset(info.versions)
+    assert info.versions == ["FIDO_2_1", "FIDO_2_0"], info.versions
     assert len(info.aaguid) == 16
     assert info.max_msg_size >= 1024
     assert info.pin_uv_protocols == [2, 1]

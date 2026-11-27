@@ -54,6 +54,8 @@ rustPlatform.buildRustPackage {
     # Cold-boots the same disposable swtpm across phases in swtpm-pin-nv.sh.
     "--skip"
     "tpm::pin_nv::tests::swtpm_pin_nv"
+    "--skip"
+    "ctap2::protocol1_compliance_tests::swtpm_nv_ctap"
   ];
   nativeCheckInputs = lib.optionals (component == "daemon") [ dbus ];
   env.SQLX_OFFLINE = "true";

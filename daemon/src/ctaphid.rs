@@ -102,7 +102,12 @@ struct ProcessingRequest {
     last_keepalive_status: u8,
 }
 
-enum WorkerCommand {
+pub(crate) enum WorkerCommand {
+    Manage {
+        request: crate::management::ManagementRequest,
+        deadline: Instant,
+        reply: mpsc::Sender<color_eyre::Result<crate::management::ManagementResponse>>,
+    },
     Cbor {
         id: u64,
         cid: u32,
@@ -145,11 +150,53 @@ impl PacketHandler {
         tpm_path: Option<PathBuf>,
         approval: Box<dyn crate::approval::UserApproval>,
     ) -> Self {
+        Self::spawn(move |_| {
+            Some(ctap2::Authenticator::new_with_approval(
+                store_dir, tpm_path, approval,
+            ))
+        })
+    }
+
+    pub fn start_nv(
+        namespace: store::nv_namespace::NvNamespace,
+        path: PathBuf,
+    ) -> color_eyre::Result<(Self, crate::bus::BusApproval)> {
+        let (started, ready) = mpsc::channel();
+        let handler = Self::spawn(move |commands| {
+            let result: color_eyre::Result<_> = (|| {
+                let tpm = crate::tpm::Tpm::open(&path, None)?;
+                // SystemApproval always denies. No command loop or endpoint exists
+                // until recovery succeeds, and dispatch uses only the real agent.
+                let mut auth = ctap2::Authenticator::new_with_nv_namespace(
+                    namespace,
+                    tpm,
+                    Box::new(crate::approval::SystemApproval),
+                )?;
+                let approval = crate::bus::start_for(crate::bus::ManagementBackend::Nv(commands))?;
+                auth.approval = Box::new(approval.clone());
+                Ok((auth, approval))
+            })();
+            match result {
+                Ok((auth, approval)) => started.send(Ok(approval)).ok().map(|_| auth),
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    None
+                }
+            }
+        });
+        Ok((handler, ready.recv()??))
+    }
+
+    fn spawn(
+        init: impl FnOnce(mpsc::Sender<WorkerCommand>) -> Option<ctap2::Authenticator> + Send + 'static,
+    ) -> Self {
         let (worker_tx, command_rx) = mpsc::channel();
+        let startup_tx = worker_tx.clone();
         let (result_tx, worker_rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut authenticator =
-                ctap2::Authenticator::new_with_approval(store_dir, tpm_path, approval);
+            let Some(mut authenticator) = init(startup_tx) else {
+                return;
+            };
             let mut assertion_channel = None;
             while let Ok(command) = command_rx.recv() {
                 match command {
@@ -168,6 +215,22 @@ impl PacketHandler {
                         if result_tx.send(WorkerResult { id, cid, payload }).is_err() {
                             break;
                         }
+                    }
+                    WorkerCommand::Manage {
+                        request,
+                        deadline,
+                        reply,
+                    } => {
+                        let result = if Instant::now() >= deadline {
+                            Err(crate::management::ManagementError::Timeout.into())
+                        } else {
+                            authenticator.with_nv_management(|ns, tpm| {
+                                Ok(crate::management::dispatch_nv_until(
+                                    ns, tpm, &request, deadline,
+                                ))
+                            })
+                        };
+                        let _ = reply.send(result);
                     }
                     WorkerCommand::CancelState => authenticator.cancel_pending(),
                     WorkerCommand::Tpm { command, response } => {

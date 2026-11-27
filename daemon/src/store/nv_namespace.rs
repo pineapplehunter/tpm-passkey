@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests;
 use super::*;
-use crate::tpm::{Tpm, pin_nv::Generation};
+use crate::tpm::{
+    Tpm,
+    pin_nv::{Generation, PinStatus},
+};
 use color_eyre::eyre::ensure;
 use sqlx::{Sqlite, Transaction};
 use std::os::unix::fs::DirBuilderExt;
@@ -43,6 +46,95 @@ pub struct Contents {
     pub credentials: Vec<StoredCtap2Credential>,
     pub default_pcrs: Option<Vec<u32>>,
     pub migration: Option<MigrationConfig>,
+    // Authenticated together with credentials. Never reset the high-water mark
+    // on deletion, full CTAP save or authorized reset.
+    last_local_id: i64,
+    listing: std::collections::BTreeMap<Vec<u8>, Listing>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Listing {
+    local_id: i64,
+    registered_at: String,
+    last_used_at: Option<String>,
+    sign_count: u32,
+    #[serde(skip)]
+    used: bool,
+}
+
+impl Contents {
+    /// Commit a successful assertion including last-used time even when the
+    /// CTAP counter has saturated. Use the pre-sign count as a precondition.
+    pub fn record_assertion(&mut self, id: &[u8], expected: u32) -> Result<()> {
+        let c = self
+            .credentials
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or(ManagementError::NotFound)?;
+        ensure!(c.sign_count == expected, "assertion counter changed");
+        self.listing
+            .get_mut(id)
+            .ok_or(ManagementError::Integrity)?
+            .used = true;
+        c.sign_count = expected.saturating_add(1);
+        Ok(())
+    }
+
+    /// For the authorized CTAP CM deletion path, inside NvNamespace::update.
+    pub fn delete_credential(&mut self, id: &[u8]) -> Result<()> {
+        let i = self
+            .credentials
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(ManagementError::NotFound)?;
+        self.credentials.remove(i);
+        Ok(())
+    }
+
+    fn sync_listing(&mut self, now: &str) -> Result<()> {
+        let mut live = std::collections::HashSet::new();
+        for c in &self.credentials {
+            ensure!(live.insert(c.id.as_slice()), "duplicate credential ID");
+            if let Some(m) = self.listing.get_mut(&c.id) {
+                ensure!(c.sign_count >= m.sign_count, "credential counter decreased");
+                if m.used || m.sign_count != c.sign_count {
+                    m.used = false;
+                    m.last_used_at = Some(now.to_owned());
+                    m.sign_count = c.sign_count;
+                }
+            } else {
+                self.last_local_id = self
+                    .last_local_id
+                    .checked_add(1)
+                    .ok_or_else(|| eyre!("credential ID space exhausted"))?;
+                self.listing.insert(
+                    c.id.clone(),
+                    Listing {
+                        local_id: self.last_local_id,
+                        registered_at: now.into(),
+                        last_used_at: None,
+                        sign_count: c.sign_count,
+                        used: false,
+                    },
+                );
+            }
+        }
+        self.listing.retain(|id, _| live.contains(id.as_slice()));
+        Ok(())
+    }
+
+    pub(crate) fn summary(&self, c: &StoredCtap2Credential) -> Result<StoredCredentialSummary> {
+        let m = self.listing.get(&c.id).ok_or(ManagementError::Integrity)?;
+        Ok(StoredCredentialSummary {
+            local_id: m.local_id,
+            id: c.id.clone(),
+            rp_id: c.rp_id.clone(),
+            user_name: c.user_name.clone(),
+            registered_at: m.registered_at.clone(),
+            last_used_at: m.last_used_at.clone(),
+            policy_selection: c.policy.as_ref().map(|p| p.selection.clone()),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +202,14 @@ impl NvNamespace {
         })
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn selector(&self) -> (u32, [u8; 32]) {
+        (self.index, self.instance)
+    }
+
     /// Explicit fresh-store AND fresh-index operation, never a startup path.
     /// The acquired handle holds the installation-wide lock. Reserve the new path
     /// first; if DefineSpace refuses an occupied index, no old data changes.
@@ -153,21 +253,33 @@ impl NvNamespace {
     /// Inspect verified state only. Never return credential references borrowed
     /// from the transaction. The caller must not cache credentials across work.
     pub fn read<T>(&self, tpm: &mut Tpm, f: impl FnOnce(&Contents) -> Result<T>) -> Result<T> {
-        self.inspect(tpm, |n| f(&n.contents))
+        self.inspect(tpm, |_, n| f(&n.contents))
+    }
+
+    pub(crate) fn read_with_pin_status<T>(
+        &self,
+        tpm: &mut Tpm,
+        f: impl FnOnce(PinStatus, &Contents) -> Result<T>,
+    ) -> Result<T> {
+        self.inspect(tpm, |status, n| f(status, &n.contents))
     }
 
     pub fn identifier(&self, tpm: &mut Tpm) -> Result<[u8; 16]> {
-        self.inspect(tpm, |n| Ok(n.identifier))
+        self.inspect(tpm, |_, n| Ok(n.identifier))
     }
 
-    fn inspect<T>(&self, tpm: &mut Tpm, f: impl FnOnce(&Namespace) -> Result<T>) -> Result<T> {
-        tpm.with_stable_namespace(self.index, &self.instance, |g, k| {
+    fn inspect<T>(
+        &self,
+        tpm: &mut Tpm,
+        f: impl FnOnce(PinStatus, &Namespace) -> Result<T>,
+    ) -> Result<T> {
+        tpm.with_stable_pin_status(self.index, &self.instance, |status, k| {
             block_on_store(async {
                 let pool = self.connect().await?;
                 let mut tx = pool.begin().await?;
                 let (saved, n) = get(&mut tx, k).await?;
-                ensure!(saved == g, "stale namespace");
-                let result = f(&n)?;
+                ensure!(saved == status.generation, "stale namespace");
+                let result = f(status, &n)?;
                 tx.commit().await?;
                 Ok(result)
             })
@@ -181,17 +293,43 @@ impl NvNamespace {
         tpm: &mut Tpm,
         f: impl FnOnce(&mut Contents) -> Result<T>,
     ) -> Result<T> {
-        tpm.with_stable_namespace(self.index, &self.instance, |g, k| {
-            block_on_store(async {
-                let pool = self.connect().await?;
-                let mut tx = pool.begin().await?;
-                let (saved, mut n) = get(&mut tx, k).await?;
-                ensure!(saved == g, "stale namespace");
-                let result = f(&mut n.contents)?;
-                put(&mut tx, k, &g, &n, false).await?;
-                tx.commit().await?;
-                Ok(result)
-            })
+        self.transaction(tpm, true, None, |s, _, _| f(s))
+    }
+
+    /// Worker-only: maintain exclusive ownership of both the installation and
+    /// the TPM throughout. Finish the NV auth session before other TPM work.
+    /// Callback errors discard all SQL changes; read-only calls never rewrite.
+    pub(crate) fn transaction<T>(
+        &self,
+        tpm: &mut Tpm,
+        write: bool,
+        deadline: Option<std::time::Instant>,
+        f: impl FnOnce(&mut Contents, &mut Tpm, &str) -> Result<T>,
+    ) -> Result<T> {
+        let (g, k) = tpm.with_stable_namespace(self.index, &self.instance, |g, k| {
+            Ok((g, zeroize::Zeroizing::new(*k)))
+        })?;
+        block_on_store(async {
+            let pool = self.connect().await?;
+            let mut tx = pool.begin().await?;
+            let (saved, mut n) = get(&mut tx, &k).await?;
+            ensure!(saved == g, "stale namespace");
+            let now: String = sqlx::query_scalar("SELECT CURRENT_TIMESTAMP")
+                .fetch_one(&mut *tx)
+                .await?;
+            let result = f(&mut n.contents, tpm, &now)?;
+            if write {
+                n.contents.sync_listing(&now)?;
+                put(&mut tx, &k, &g, &n, false).await?;
+            }
+            // A deadline that passed during encoding or SQLite lock contention
+            // must not authorize a late commit. Once commit starts the response
+            // may still be lost or exceed the caller's budget.
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(ManagementError::Timeout.into());
+            }
+            tx.commit().await?;
+            Ok(result)
         })
     }
     /// A failed/lost SQL reply must leave NV pending. Keep SQL cleanup
@@ -202,6 +340,7 @@ impl NvNamespace {
             let mut tx = pool.begin().await?;
             let (_, mut n) = get(&mut tx, k).await?;
             n.contents.credentials.clear();
+            n.contents.listing.clear();
             n.identifier = Namespace::empty(k, &g)?.identifier;
             put(&mut tx, k, &g, &n, false).await?;
             tx.commit().await?;
@@ -219,7 +358,7 @@ impl NvNamespace {
 }
 fn mac(key: &[u8; 32], g: &Generation, payload: &[u8]) -> Result<HmacSha256> {
     let mut mac = HmacSha256::new_from_slice(key)?;
-    mac.update(b"tpm-passkey PNV2 namespace CBOR v1\0");
+    mac.update(b"tpm-passkey PNV2 namespace CBOR v2\0");
     mac.update(g);
     mac.update(payload);
     Ok(mac)

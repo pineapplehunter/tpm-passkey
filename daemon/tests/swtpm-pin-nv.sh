@@ -21,6 +21,9 @@ for phase in initialize power-cycle exhaust blocked pending finish finished; do
     sleep 0.05
   done
   kill -0 "$pid"
+  if [[ $phase == initialize ]]; then
+    cargo test -p tpm-passkey-daemon --lib ctap2::protocol1_compliance_tests::swtpm_nv_ctap -- --ignored --exact
+  fi
   PIN_NV_TEST_PHASE=$phase cargo test -p tpm-passkey-daemon --lib tpm::pin_nv::tests::swtpm_pin_nv -- --ignored --exact
   # SIGTERM alone performs an orderly STATE shutdown (a TPM Restart,
   # not a TPM Reset); require a genuine cold startup in the next phase.

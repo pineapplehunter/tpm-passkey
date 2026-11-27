@@ -715,6 +715,35 @@ impl Tpm {
         ))
     }
 
+    /// Check the *signed approval* against the current PCRs. An authorized
+    /// key's final authPolicy is stable across migrations and is not itself a
+    /// PCR digest. A transport/session failure is unknown, not a stale policy.
+    pub(crate) fn authorized_pcr_stale(
+        &mut self,
+        binding: &PcrPolicyBinding,
+        authority: &TpmCredential,
+    ) -> Result<bool> {
+        let indices = pcr_indices_from_selection(&binding.selection)?;
+        let old = self.pcr_selection_list.clone();
+        self.pcr_selection_list = pcr_selection_for_indices(&indices)?;
+        let result = (|| {
+            let parent = self.create_storage_parent()?;
+            let _guard = ObjectHandleGuard {
+                context: &mut self.context as *mut Context,
+                handle: parent.into(),
+            };
+            match self.authorized_session(parent, binding, authority) {
+                Ok(_) => Ok(false),
+                Err(e) if matches!(e.downcast_ref::<tss_esapi::Error>(), Some(tss_esapi::Error::Tss2Error(rc)) if rc.kind() == Some(tss_esapi::constants::Tss2ResponseCodeKind::Signature)) => {
+                    Ok(true)
+                }
+                Err(e) => Err(e),
+            }
+        })();
+        self.pcr_selection_list = old;
+        result
+    }
+
     // Return the shared PolicyAuthorize prefix. Each object restricts the final
     // command separately (Sign for the credential, Unseal for its companion).
     fn authorized_session(

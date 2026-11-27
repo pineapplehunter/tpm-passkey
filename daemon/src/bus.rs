@@ -260,10 +260,14 @@ fn control() -> ApprovalControl {
     ApprovalControl::new(None, Instant::now() + DEFAULT_APPROVAL_TIMEOUT)
 }
 
+#[derive(Clone)]
+pub(crate) enum ManagementBackend {
+    Legacy(std::path::PathBuf, ctap2::TpmCmdSender),
+    Nv(std::sync::mpsc::Sender<crate::ctaphid::WorkerCommand>),
+}
 struct Daemon {
     approval: BusApproval,
-    store_dir: std::path::PathBuf,
-    tpm: ctap2::TpmCmdSender,
+    backend: ManagementBackend,
     management_busy: Arc<AtomicBool>,
 }
 #[zbus::interface(name = "io.github.pineapplehunter.TpmPasskey1")]
@@ -385,13 +389,41 @@ impl Daemon {
                     ));
                 }
                 let busy = Busy(self.management_busy.clone());
-                let dir = self.store_dir.clone();
-                let tpm = self.tpm.clone();
+                let backend = self.backend.clone();
                 let deadline = control.deadline;
                 let task = tokio::task::spawn_blocking(move || {
                     let _busy = busy;
-                    let response =
-                        crate::management::dispatch_until(&dir, Some(&tpm), &request, deadline);
+                    let response = match backend {
+                        ManagementBackend::Legacy(dir, tpm) => {
+                            crate::management::dispatch_until(&dir, Some(&tpm), &request, deadline)
+                        }
+                        ManagementBackend::Nv(worker) => {
+                            let (reply, result) = std::sync::mpsc::channel();
+                            worker
+                                .send(crate::ctaphid::WorkerCommand::Manage {
+                                    request,
+                                    deadline,
+                                    reply,
+                                })
+                                .map_err(|_| denied())?;
+                            // Busy remains held until the worker actually finishes,
+                            // even if the original D-Bus deadline expires first.
+                            match result.recv().map_err(|_| denied())? {
+                                Ok(response) => response,
+                                // Authorization and request validation succeeded. A
+                                // failed NV preflight is an operation failure, not
+                                // a polkit denial. Never expose the raw TPM/SQL error.
+                                Err(error) => wire::ManagementResponse {
+                                    ok: false,
+                                    result: None,
+                                    error: Some(
+                                        crate::management::ManagementError::from_report(&error)
+                                            .to_string(),
+                                    ),
+                                },
+                            }
+                        }
+                    };
                     let mut encoded = Vec::new();
                     ciborium::into_writer(&response, &mut encoded).map_err(|_| denied())?;
                     if encoded.len() > wire::transport::MAX_RESPONSE_BYTES {
@@ -415,6 +447,9 @@ impl Drop for Busy {
 /// Start once, before creating UHID. A lost privileged bus is fatal, never a
 /// reason to fall back to PAM, a terminal, or another approval connection.
 pub fn start(store_dir: std::path::PathBuf, tpm: ctap2::TpmCmdSender) -> Result<BusApproval> {
+    start_for(ManagementBackend::Legacy(store_dir, tpm))
+}
+pub(crate) fn start_for(backend: ManagementBackend) -> Result<BusApproval> {
     let registry = Arc::new(Mutex::new(Registry::default()));
     let shared = registry.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -447,8 +482,7 @@ pub fn start(store_dir: std::path::PathBuf, tpm: ctap2::TpmCmdSender) -> Result<
                                 wire::DAEMON_PATH,
                                 Daemon {
                                     approval: approval.clone(),
-                                    store_dir,
-                                    tpm,
+                                    backend,
                                     management_busy: Arc::new(AtomicBool::new(false)),
                                 },
                             )

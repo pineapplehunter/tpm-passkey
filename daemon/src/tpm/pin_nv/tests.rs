@@ -6,15 +6,7 @@ use super::*;
 #[ignore = "needs dedicated swtpm; see daemon/tests/swtpm-pin-nv.sh"]
 fn swtpm_pin_nv() -> Result<()> {
     let port = std::env::var("PIN_NV_TEST_PORT")?.parse::<u16>()?;
-    let connect = || -> Result<Tpm> {
-        let context = Context::new(format!("swtpm:host=127.0.0.1,port={port}").parse()?)?;
-        let (pcr_selection_list, pcr_selection_name) = default_pcr_selection(None)?;
-        Ok(Tpm {
-            context,
-            pcr_selection_list,
-            pcr_selection_name,
-        })
-    };
+    let connect = || Tpm::connect_test_swtpm(port);
     let mut tpm = connect()?;
     let index = 0x0150_0068;
     let id_file = PathBuf::from(std::env::var("PIN_NV_TEST_DIR")?).join("installation-id");
@@ -33,6 +25,7 @@ fn swtpm_pin_nv() -> Result<()> {
     let wrong = || Some(Zeroizing::new([0x67; 16]));
     match std::env::var("PIN_NV_TEST_PHASE")?.as_str() {
         "initialize" => {
+            crate::management::nv_tests::exercise(&mut tpm, run)?;
             std::fs::write(&id_file, id)?;
             let backup = std::fs::read(&id_file)?;
             ns.provision_fresh(&mut tpm)?;

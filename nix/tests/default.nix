@@ -23,23 +23,30 @@
                 inherit pkgs package;
               };
             })
-            [
-              "management"
-              "management-access"
-              "ctap-transport"
-              "ctap-credentials"
-              "credential-management"
-              "pin-management"
-              "factory-reset"
-              "state-integrity"
-              "approval-cancel"
-              "approval-lifecycle"
-              "gtk-approval"
-              "signing-sessions"
-              "migration-rebind"
-              "migration-reboot"
-              "migration-upgrade"
-            ]
+            (
+              [
+                "management"
+                "management-access"
+                "ctap-transport"
+                "ctap-credentials"
+                "credential-management"
+                "pin-management"
+                "nv-provision"
+                "factory-reset"
+                "state-integrity"
+                "approval-cancel"
+                "approval-lifecycle"
+                "gtk-approval"
+                "signing-sessions"
+                "migration-rebind"
+                "migration-reboot"
+                "migration-upgrade"
+              ]
+              ++ lib.optionals (pkgs.stdenv.hostPlatform.system == "x86_64-linux") [
+                "nv-serving"
+                "nv-token"
+              ]
+            )
         )
         // {
           approval-options = import ./approval-options.nix { inherit pkgs package; };

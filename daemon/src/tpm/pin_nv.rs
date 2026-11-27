@@ -33,6 +33,15 @@ pub type PinHash = Zeroizing<[u8; 16]>;
 /// alongside each credential, not just placed in a separate SQLite row.
 pub type Generation = [u8; 32];
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct PinStatus {
+    pub generation: Generation,
+    pub epoch: [u8; 34],
+    pub configured: bool,
+    pub retries: u8,
+    pub power_cycle_required: bool,
+}
+
 fn generation(r: &Record) -> Generation {
     r[GENERATION].try_into().expect("fixed record layout")
 }
@@ -102,6 +111,16 @@ fn write(ctx: &mut Context, s: AuthSession, h: NvIndexHandle, r: &Record) -> Res
 }
 
 impl Tpm {
+    #[cfg(test)]
+    pub(crate) fn connect_test_swtpm(port: u16) -> Result<Self> {
+        let context = Context::new(format!("swtpm:host=127.0.0.1,port={port}").parse()?)?;
+        let (pcr_selection_list, pcr_selection_name) = default_pcr_selection(None)?;
+        Ok(Tpm {
+            context,
+            pcr_selection_list,
+            pcr_selection_name,
+        })
+    }
     // Both primaries are deterministic for their hierarchy seed/template. The
     // owner seed survives reboot; the null seed changes on TPM Reset. No TPM
     // handle or secret is cached across calls and no TPM device is opened here.
@@ -278,9 +297,25 @@ impl Tpm {
         instance: &[u8; 32],
         f: impl FnOnce(Generation, &[u8; 32]) -> Result<T>,
     ) -> Result<T> {
+        self.with_stable_pin_status(index, instance, |s, k| f(s.generation, k))
+    }
+
+    pub(crate) fn with_stable_pin_status<T>(
+        &mut self,
+        index: u32,
+        instance: &[u8; 32],
+        f: impl FnOnce(PinStatus, &[u8; 32]) -> Result<T>,
+    ) -> Result<T> {
         self.with_pin_record(index, instance, |_, _, _, auth, r| {
             ensure!(r[STATE] != RESETTING, "PIN reset pending");
-            f(generation(r), &Self::namespace_key(auth))
+            let status = PinStatus {
+                generation: generation(r),
+                epoch: r[EPOCH].try_into()?,
+                configured: r[STATE] == CONFIGURED,
+                retries: r[4],
+                power_cycle_required: r[4] != 0 && r[5] == 3,
+            };
+            f(status, &Self::namespace_key(auth))
         })
     }
 
@@ -392,6 +427,18 @@ impl Tpm {
         decrypt: impl FnOnce() -> Option<PinHash>,
         replacement: Option<&PinHash>,
     ) -> Result<PinResult> {
+        self.verify_pin_nv_deferred(index, instance, decrypt, || replacement.cloned())
+    }
+
+    /// Called only after the old PIN matches. The caller can retain any new-PIN
+    /// validation error and report it after retry restoration has committed.
+    pub(crate) fn verify_pin_nv_deferred(
+        &mut self,
+        index: u32,
+        instance: &[u8; 32],
+        decrypt: impl FnOnce() -> Option<PinHash>,
+        replacement: impl FnOnce() -> Option<PinHash>,
+    ) -> Result<PinResult> {
         self.with_pin_record(index, instance, |ctx, s, h, auth, r| {
             ensure!(
                 r[STATE] == CONFIGURED,
@@ -407,12 +454,16 @@ impl Tpm {
             r[5] += 1;
             write(ctx, s, h, r)?;
             if decrypt().is_some_and(|pin| verifier(auth, &pin).verify_slice(&r[TAG]).is_ok()) {
-                if let Some(new) = replacement {
-                    set_verifier(r, auth, new)
-                }
                 r[4] = MAX;
                 r[5] = 0;
                 write(ctx, s, h, r)?;
+                // CTAP changePIN checks the replacement only after old-PIN
+                // success and durable retry restoration. A lost final reply
+                // never authorizes a token or a host-side retry/repair.
+                if let Some(new) = replacement() {
+                    set_verifier(r, auth, &new);
+                    write(ctx, s, h, r)?;
+                }
                 Ok(PinResult::Verified)
             } else if r[4] == 0 {
                 Ok(PinResult::Blocked)

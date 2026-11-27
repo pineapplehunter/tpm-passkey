@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 mod authenticator_data;
 mod cbor_codec;
 mod hmac_secret;
+mod nv;
 mod protocol;
 
 use authenticator_data::*;
@@ -63,10 +64,11 @@ pub const AAGUID: [u8; 16] = [
 ];
 
 pub struct Authenticator {
+    nv: Option<nv::Binding>,
     store_dir: PathBuf,
     tpm_path: Option<PathBuf>,
     tpm: Option<tpm::Tpm>,
-    approval: Box<dyn approval::UserApproval>,
+    pub(crate) approval: Box<dyn approval::UserApproval>,
     credentials: Vec<Credential>,
     credential_load_failed: bool,
     pending_assertion: Option<PendingAssertion>,
@@ -167,6 +169,7 @@ impl Authenticator {
         };
 
         Self {
+            nv: None,
             store_dir,
             tpm_path,
             tpm,
@@ -225,6 +228,13 @@ impl Authenticator {
     }
 
     pub fn handle_cbor(&mut self, payload: &[u8]) -> Vec<u8> {
+        if self.nv.is_some() {
+            return self.handle_nv_cbor(payload);
+        }
+        self.dispatch_cbor(payload, Instant::now())
+    }
+
+    fn dispatch_cbor(&mut self, payload: &[u8], received_at: Instant) -> Vec<u8> {
         // Only an immediately following, parameterless GetNextAssertion may use
         // the retained salts/key. Invalid and unknown commands interrupt it too.
         if payload != [u8::from(Ctap2Command::GetNextAssertion)] {
@@ -271,9 +281,7 @@ impl Authenticator {
         let result = match command {
             Ctap2Command::GetInfo => body
                 .is_empty()
-                .then(|| {
-                    get_info_response(self.client_pin.is_some() || self.client_pin_load_failed)
-                })
+                .then(|| get_info_response(self.pin_configured() || self.client_pin_load_failed))
                 .ok_or(ErrorStatus::InvalidCbor),
             Ctap2Command::ClientPin => self.client_pin(body),
             Ctap2Command::MakeCredential => self.make_credential(body),
@@ -283,7 +291,7 @@ impl Authenticator {
             Ctap2Command::CredentialManagementPreview => Err(ErrorStatus::InvalidCommand),
             Ctap2Command::Reset => {
                 if body.is_empty() {
-                    self.reset()
+                    self.reset(received_at)
                 } else {
                     Err(ErrorStatus::InvalidCbor)
                 }
@@ -335,8 +343,8 @@ impl Authenticator {
     /// authenticatorReset (0x07): factory-resets the authenticator, deleting all
     /// credentials and clearing the configured PIN. CTAP2.2 §6.6 requires user
     /// presence (and, when set, alwaysUv) before performing the reset.
-    fn reset(&mut self) -> Result<Vec<u8>, ErrorStatus> {
-        if self.powered_up_at.elapsed() > Duration::from_secs(10) {
+    fn reset(&mut self, received_at: Instant) -> Result<Vec<u8>, ErrorStatus> {
+        if received_at.saturating_duration_since(self.powered_up_at) > Duration::from_secs(10) {
             return Err(ErrorStatus::NotAllowed);
         }
         self.user_presence_approved(
@@ -345,6 +353,9 @@ impl Authenticator {
         )?;
         if self.operation_is_cancelled() {
             return Err(ErrorStatus::KeepaliveCancel);
+        }
+        if self.nv.is_some() {
+            return self.reset_nv();
         }
         store::reset_authenticator_state_from_dir(&self.store_dir).map_err(|error| {
             log::warn!("failed to persist authenticator reset: {error:?}");
@@ -478,7 +489,7 @@ impl Authenticator {
                 })
             })
             .flatten();
-        if discoverable && self.client_pin.is_some() && !user_verified {
+        if discoverable && self.pin_configured() && !user_verified {
             return Err(ErrorStatus::PuatRequired);
         }
 
@@ -498,6 +509,9 @@ impl Authenticator {
                     &approval::context("register", rp_id),
                     ErrorStatus::OperationDenied,
                 );
+                if result == Err(ErrorStatus::IntegrityFailure) {
+                    return Err(ErrorStatus::IntegrityFailure);
+                }
                 if result == Err(ErrorStatus::KeepaliveCancel) {
                     return Err(ErrorStatus::KeepaliveCancel);
                 }
@@ -530,10 +544,15 @@ impl Authenticator {
             return Err(ErrorStatus::OperationDenied);
         }
 
-        let _mutation_guard = store::try_credential_mutation_guard().map_err(|error| {
-            log::warn!("failed to serialize registration with management updates: {error:?}");
-            ErrorStatus::OperationDenied
-        })?;
+        let _mutation_guard = self
+            .nv
+            .is_none()
+            .then(store::try_credential_mutation_guard)
+            .transpose()
+            .map_err(|error| {
+                log::warn!("failed to serialize registration with management updates: {error:?}");
+                ErrorStatus::OperationDenied
+            })?;
         let (pcr_indices, migration_config) = self.pcr_enrollment()?;
         let Some(tpm) = self.ensure_tpm() else {
             log::warn!("cannot create CTAP2 credential without TPM context");
@@ -790,9 +809,7 @@ impl Authenticator {
             }
         };
 
-        if let Err(error) =
-            store::update_ctap2_sign_count_in_dir(&self.store_dir, &credential_id, sign_count)
-        {
+        if let Err(error) = self.persist_sign_count(&credential_id, sign_count) {
             log::warn!(
                 "failed to persist CTAP2 assertion sign_count for rp_id={}: {error:?}",
                 rp_log
@@ -962,9 +979,7 @@ impl Authenticator {
             }
         };
 
-        if let Err(error) =
-            store::update_ctap2_sign_count_in_dir(&self.store_dir, &credential_id, sign_count)
-        {
+        if let Err(error) = self.persist_sign_count(&credential_id, sign_count) {
             log::warn!(
                 "failed to persist CTAP2 next assertion sign_count for rp_id={}: {error:?}",
                 rp_log
@@ -1042,12 +1057,23 @@ impl Authenticator {
 
         match sub_command {
             1 => {
-                let retries = i64::from(
-                    self.client_pin
-                        .as_ref()
-                        .map_or(PIN_RETRIES, |pin| pin.retries),
+                let (retries, locked) = self.nv.as_ref().map_or_else(
+                    || {
+                        (
+                            self.client_pin
+                                .as_ref()
+                                .map_or(PIN_RETRIES, |pin| pin.retries),
+                            self.consecutive_pin_mismatches >= 3,
+                        )
+                    },
+                    |binding| {
+                        (
+                            u32::from(binding.status.retries),
+                            binding.status.power_cycle_required,
+                        )
+                    },
                 );
-                let response = if self.consecutive_pin_mismatches >= 3 {
+                let response = if locked {
                     cbor!({ 3 => retries, 4 => true })
                 } else {
                     cbor!({ 3 => retries })
@@ -1327,10 +1353,17 @@ impl Authenticator {
             .iter()
             .position(|credential| credential.discoverable && credential.id == id)
             .ok_or(ErrorStatus::NoCredentials)?;
-        store::delete_ctap2_credential_from_dir(&self.store_dir, id).map_err(|error| {
-            log::warn!("failed to delete credential from store: {error:?}");
-            ErrorStatus::OperationDenied
-        })?;
+        if self.nv.is_some() {
+            self.update_nv(|c| {
+                c.credentials.remove(index);
+                Ok(())
+            })?;
+        } else {
+            store::delete_ctap2_credential_from_dir(&self.store_dir, id).map_err(|error| {
+                log::warn!("failed to delete credential from store: {error:?}");
+                ErrorStatus::OperationDenied
+            })?;
+        }
         self.credentials.remove(index);
         self.management = None;
         Ok(encode_empty_response())
@@ -1375,18 +1408,21 @@ impl Authenticator {
         new_pin_enc: &[u8],
         pin_uv_auth_param: &[u8],
     ) -> Result<Vec<u8>, ErrorStatus> {
-        if self.client_pin.is_some() {
+        if self.pin_configured() {
             return Err(ErrorStatus::PinAuthInvalid);
         }
         let (aes_key, hmac_key) = self.pin_uv_keys(key_agreement, protocol)?;
         verify_pin_uv_auth_param_protocol(protocol, &hmac_key, pin_uv_auth_param, new_pin_enc)?;
         Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
-        let new_pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
+        let new_pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
         validate_new_pin(&new_pin)?;
 
+        if self.nv.is_some() {
+            return self.set_nv_pin(&new_pin);
+        }
         let mut pin_salt = vec![0u8; 32];
         fill_random(&mut pin_salt);
-        let pin_hash = Sha256::digest(&new_pin);
+        let pin_hash = Sha256::digest(new_pin.as_slice());
         let pin_verifier = pin_verifier(&pin_salt, &pin_hash[..16]);
         let state = ClientPinState {
             pin_salt,
@@ -1413,6 +1449,19 @@ impl Authenticator {
         auth_message.extend_from_slice(new_pin_enc);
         auth_message.extend_from_slice(pin_hash_enc);
         verify_pin_uv_auth_param_protocol(protocol, &hmac_key, pin_uv_auth_param, &auth_message)?;
+        if self.nv.is_some() {
+            self.verify_nv_pin(
+                || decrypt_pin_hash(protocol, &aes_key, pin_hash_enc),
+                || {
+                    Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
+                    let pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
+                    validate_new_pin(&pin)?;
+                    Ok(Some(nv::pin_hash(&pin)))
+                },
+            )?;
+            self.cancel_pending();
+            return Ok(encode_empty_response());
+        }
         self.authenticate_pin_attempt(|| decrypt_pin_hash(protocol, &aes_key, pin_hash_enc))?;
         Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
         let new_pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
@@ -1505,6 +1554,9 @@ impl Authenticator {
         if self.client_pin_load_failed {
             return Err(ErrorStatus::OperationDenied);
         }
+        if let Some(binding) = &self.nv {
+            return binding.check_pin_attempt();
+        }
         let pin = self.client_pin.as_ref().ok_or(ErrorStatus::PinNotSet)?;
         if pin.retries == 0 {
             return Err(ErrorStatus::PinBlocked);
@@ -1529,6 +1581,9 @@ impl Authenticator {
         decrypt: impl FnOnce() -> Result<Vec<u8>, ErrorStatus>,
     ) -> Result<(), ErrorStatus> {
         self.check_pin_attempt()?;
+        if self.nv.is_some() {
+            return self.verify_nv_pin(decrypt, || Ok(None));
+        }
         let mut updated_pin = self.client_pin.clone().expect("checked configured PIN");
         updated_pin.retries -= 1;
         // Persist the charge before decryption/verification. If persistence is
@@ -1583,12 +1638,18 @@ impl Authenticator {
         })
     }
 
-    fn save_credentials(&self) -> Result<(), ErrorStatus> {
+    fn save_credentials(&mut self) -> Result<(), ErrorStatus> {
         let credentials: Vec<store::StoredCtap2Credential> = self
             .credentials
             .iter()
             .map(store::StoredCtap2Credential::from)
             .collect();
+        if self.nv.is_some() {
+            return self.update_nv(|c| {
+                c.credentials = credentials;
+                Ok(())
+            });
+        }
         store::save_ctap2_credentials_to_dir(&self.store_dir, &credentials).map_err(|error| {
             log::warn!("failed to save CTAP2 credential store: {error:?}");
             if store::is_storage_full(&error) {
@@ -1608,8 +1669,13 @@ impl Authenticator {
     /// Snapshot only the defaults for this new credential. Existing credential
     /// policies are never inferred from or rewritten by enrollment settings.
     fn pcr_enrollment(
-        &self,
+        &mut self,
     ) -> Result<(Option<Vec<u32>>, migration_crypto::MigrationConfig), ErrorStatus> {
+        if self.nv.is_some() {
+            let (pcrs, migration) =
+                self.read_nv(|c| Ok((c.default_pcrs.clone(), c.migration.clone())))?;
+            return Ok((pcrs, migration.ok_or(ErrorStatus::OperationDenied)?));
+        }
         let indices = store::load_default_pcr_policy(&self.store_dir).map_err(|error| {
             log::warn!("failed to load default migration policy: {error:?}");
             ErrorStatus::OperationDenied
@@ -1659,12 +1725,12 @@ impl Authenticator {
         self.tpm.as_mut()
     }
 
-    fn zero_length_pin_uv_auth(&self) -> Result<Vec<u8>, ErrorStatus> {
+    fn zero_length_pin_uv_auth(&mut self) -> Result<Vec<u8>, ErrorStatus> {
         self.user_presence_approved(
             &approval::context("selection", ""),
             ErrorStatus::OperationDenied,
         )?;
-        Err(if self.client_pin.is_some() {
+        Err(if self.pin_configured() {
             ErrorStatus::PinInvalid
         } else {
             ErrorStatus::PinNotSet
@@ -1698,7 +1764,7 @@ impl Authenticator {
     }
 
     fn user_presence_approved(
-        &self,
+        &mut self,
         context: &tpm_passkey_protocol::ApprovalContext,
         timeout_error: ErrorStatus,
     ) -> Result<(), ErrorStatus> {
@@ -1720,6 +1786,9 @@ impl Authenticator {
         log::debug!("approval for {}: {outcome:?}", context.operation);
         if self.operation_is_cancelled() {
             return Err(ErrorStatus::KeepaliveCancel);
+        }
+        if self.nv.is_some() {
+            self.read_nv(|_| Ok(()))?;
         }
         match outcome {
             approval::ApprovalOutcome::Approved => Ok(()),
@@ -1821,6 +1890,10 @@ impl Authenticator {
     /// Execute a TPM command issued by the management thread.
     /// This runs on the main daemon thread which owns the TPM context.
     pub fn handle_tpm_command(&mut self, command: TpmCommand) -> color_eyre::Result<()> {
+        color_eyre::eyre::ensure!(
+            self.nv.is_none(),
+            "legacy management disabled for NV installation"
+        );
         match command {
             TpmCommand::BeforeDeadline { deadline, command } => {
                 if Instant::now() >= deadline {

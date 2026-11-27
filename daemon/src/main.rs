@@ -1,8 +1,10 @@
+mod nv_installation;
 use clap::Parser;
 use color_eyre::{
     Result,
     eyre::{WrapErr, bail},
 };
+use nv_installation::NvOptions;
 use std::{env, path::PathBuf, sync::mpsc, thread, time::Duration};
 use tpm_passkey::{bus, ctaphid, hid, store, tpm};
 use uhid_virt::{OutputEvent, StreamError, UHIDDevice};
@@ -22,6 +24,8 @@ struct Cli {
     /// Directory for TPM-backed credentials
     #[arg(long, default_value = store::DEV_STORE_DIR)]
     store_dir: PathBuf,
+    #[command(flatten)]
+    nv: NvOptions,
     /// Only print resolved configuration; do not open devices or the bus
     #[arg(long)]
     dry_run: bool,
@@ -41,15 +45,21 @@ fn absolute_path(path: &PathBuf) -> PathBuf {
     }
 }
 fn run_daemon(args: Cli) -> Result<()> {
+    let selector = args.nv.selector()?;
+    if let Some(selector) = &selector
+        && args.nv.provision_nv
+    {
+        return selector.provision(&args.tpm_path);
+    }
     let store_dir = absolute_path(&args.store_dir);
     log::info!("tpm-passkey-daemon starting");
     log::info!("uhid path: {}", args.uhid_path.display());
     log::info!("tpm path: {}", args.tpm_path.display());
-    log::info!("store: {}", store_dir.display());
-    log::info!(
-        "credential database: {}",
-        store::credentials_database_path_in_dir(&store_dir).display()
-    );
+    if selector.is_none() {
+        log::info!("legacy store: {}", store_dir.display());
+    } else {
+        log::info!("explicit NV installation selected");
+    }
     if args.dry_run {
         log::info!("dry run: not opening UHID, TPM or system bus");
         return Ok(());
@@ -58,30 +68,37 @@ fn run_daemon(args: Cli) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("tpm-passkey-daemon must run as root");
     }
-    if let Err(error) = tpm::check_device(&args.tpm_path) {
-        log::warn!(
-            "TPM device {} is not accessible yet: {error}",
-            args.tpm_path.display()
+    let (mut ctaphid, approval, tpm_cmd_rx) = if let Some(selector) = selector {
+        let (handler, approval) =
+            ctaphid::PacketHandler::start_nv(selector.acquire()?, args.tpm_path.clone())?;
+        (handler, approval, None)
+    } else {
+        if let Err(error) = tpm::check_device(&args.tpm_path) {
+            log::warn!(
+                "TPM device {} is not accessible yet: {error}",
+                args.tpm_path.display()
+            );
+        }
+        let (tpm_cmd_tx, tpm_cmd_rx) = mpsc::channel::<(
+            tpm_passkey::ctap2::TpmCommand,
+            mpsc::Sender<tpm_passkey::ctap2::TpmCmdResult>,
+        )>();
+        let approval = bus::start(store_dir.clone(), tpm_cmd_tx)?;
+        let ctaphid = ctaphid::PacketHandler::new_with_user_approval(
+            store_dir,
+            Some(args.tpm_path.clone()),
+            Box::new(approval.clone()),
         );
-    }
-    let (tpm_cmd_tx, tpm_cmd_rx) = mpsc::channel::<(
-        tpm_passkey::ctap2::TpmCommand,
-        mpsc::Sender<tpm_passkey::ctap2::TpmCmdResult>,
-    )>();
-    let approval = bus::start(store_dir.clone(), tpm_cmd_tx)?;
+        (ctaphid, approval, Some(tpm_cmd_rx))
+    };
     let mut device = UHIDDevice::create_with_path(hid::create_params(), &args.uhid_path)
         .wrap_err_with(|| format!("opening UHID device {}", args.uhid_path.display()))?;
-    let mut ctaphid = ctaphid::PacketHandler::new_with_user_approval(
-        store_dir,
-        Some(args.tpm_path.clone()),
-        Box::new(approval.clone()),
-    );
     log::info!("created virtual FIDO HID device; waiting for host reports");
     loop {
         if !approval.healthy() {
             bail!("privileged system bus service disconnected");
         }
-        if let Ok((command, resp_tx)) = tpm_cmd_rx.try_recv() {
+        if let Some((command, resp_tx)) = tpm_cmd_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             ctaphid.queue_tpm_command(command, resp_tx);
         }
         if let Some(ctaphid::PacketOutcome::Response(response)) = ctaphid.poll() {

@@ -257,8 +257,7 @@ async fn install(bus: &PrivateBus) -> (BusApproval, tokio::task::JoinHandle<()>)
             wire::DAEMON_PATH,
             Daemon {
                 approval: approval.clone(),
-                store_dir: "/does-not-exist".into(),
-                tpm,
+                backend: ManagementBackend::Legacy("/does-not-exist".into(), tpm),
                 management_busy: Arc::new(AtomicBool::new(false)),
             },
         )
@@ -381,8 +380,7 @@ fn management_authorizes_before_fd_decode_and_rejects_operation_substitution() {
                 wire::DAEMON_PATH,
                 Daemon {
                     approval,
-                    store_dir: "/does-not-exist".into(),
-                    tpm,
+                    backend: ManagementBackend::Legacy("/does-not-exist".into(), tpm),
                     management_busy: Arc::new(AtomicBool::new(false)),
                 },
             )

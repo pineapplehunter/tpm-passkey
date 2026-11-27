@@ -69,6 +69,14 @@ pub fn create_configuration(passphrase: &str) -> Result<MigrationConfig, CryptoE
     config_from_secret(&secret, passphrase)
 }
 
+/// Authenticate without creating or retaining an unlocked key cache.
+pub(crate) fn verify_passphrase(
+    config: &MigrationConfig,
+    passphrase: &str,
+) -> Result<(), CryptoError> {
+    unlock_scalar(config, passphrase).map(drop)
+}
+
 /// Re-encrypt the same private key with a new passphrase and fresh KDF salt
 /// and nonce. The public key remains unchanged.
 pub fn change_passphrase(

@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
@@ -13,6 +14,10 @@ let
     ;
   cfg = config.services.tpm-passkey;
   agent = lib.getExe cfg.approval.package;
+  nv = cfg.nv;
+  # No inferred selectors, even if an old or empty store exists.
+  nvArgs = "--nv --nv-index ${toString nv.index} --nv-installation-id ${toString nv.installationId}";
+  storeArgs = if nv.enable then nvArgs else "--store-dir /var/lib/tpm-passkey";
   autostart = pkgs.writeShellScript "tpm-passkey-approval-autostart" ''
     if ${pkgs.coreutils}/bin/id -nG | ${pkgs.gnugrep}/bin/grep -qw -- ${lib.escapeShellArg cfg.accessGroup}; then
       exec ${agent}
@@ -24,6 +29,19 @@ in
     enable = mkEnableOption "TPM-backed FIDO2 authenticator daemon";
     package = lib.mkPackageOption pkgs "tpm-passkey-daemon" { };
     cliPackage = lib.mkPackageOption pkgs "tpm-passkey" { };
+    nv = {
+      enable = mkEnableOption "fresh-only owner NV serving (requires explicit provisioning)";
+      index = mkOption {
+        type = types.nullOr (types.strMatching "0x01[0-9a-fA-F]{6}");
+        default = null;
+        description = "Administrator-reserved vacant TPM NV handle in hexadecimal. No default index.";
+      };
+      installationId = mkOption {
+        type = types.nullOr (types.strMatching "[0-9a-fA-F]{64}");
+        default = null;
+        description = "Stable public installation ID: 32 independent random bytes in hexadecimal, kept outside rollbackable state.";
+      };
+    };
     tpmPath = mkOption {
       type = types.str;
       default = "/dev/tpmrm0";
@@ -68,6 +86,16 @@ in
   config = mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          if nv.enable then
+            nv.index != null
+            && nv.installationId != null
+            && nv.installationId != lib.concatStrings (lib.replicate 64 "0")
+          else
+            nv.index == null && nv.installationId == null;
+        message = "NV selection requires nv.enable, an explicit index and a nonzero installationId together";
+      }
+      {
         assertion = builtins.match "[a-z_][a-z0-9_-]*" cfg.accessGroup != null;
         message = "services.tpm-passkey.accessGroup must be a simple Unix group name";
       }
@@ -100,6 +128,28 @@ in
         };
       });
     '';
+    # Unlike RuntimeDirectory these locks survive service stop/restart and are
+    # shared by provisioning, the daemon and any manually started instance.
+    systemd.tmpfiles.rules = lib.optionals nv.enable [
+      "d /run/tpm-passkey-nv-locks 0700 root root -"
+      "d /var/lib/tpm-passkey-nv 0700 root root -"
+    ];
+    systemd.services.tpm-passkey-provision-nv = mkIf nv.enable {
+      description = "Explicitly provision a fresh TPM passkey NV installation";
+      after = [ "systemd-tmpfiles-setup.service" ];
+      # No wantedBy and no dependency from the daemon. Manual start only.
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe cfg.package} ${nvArgs} --tpm-path ${utils.escapeSystemdExecArg cfg.tpmPath} --provision-nv";
+        UMask = "0077";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          "/var/lib/tpm-passkey-nv"
+          "/run/tpm-passkey-nv-locks"
+        ];
+      };
+    };
     systemd.services.tpm-passkey = {
       description = "TPM-backed FIDO2 authenticator";
       after = [
@@ -118,7 +168,8 @@ in
         cfg.tpmPath
       ];
       serviceConfig = {
-        ExecStart = "${lib.getExe cfg.package} --store-dir /var/lib/tpm-passkey --tpm-path ${cfg.tpmPath} --uhid-path ${cfg.uhidPath}";
+        ExecStart = "${lib.getExe cfg.package} ${storeArgs} --tpm-path ${utils.escapeSystemdExecArg cfg.tpmPath} --uhid-path ${utils.escapeSystemdExecArg cfg.uhidPath}";
+        ReadWritePaths = lib.optional nv.enable "/run/tpm-passkey-nv-locks";
         Type = "dbus";
         BusName = "io.github.pineapplehunter.TpmPasskey1";
         NoNewPrivileges = true;
@@ -126,11 +177,11 @@ in
         PrivateTmp = true;
         ProtectHome = true;
         ProtectSystem = "strict";
-        Restart = "on-failure";
+        Restart = if nv.enable then "no" else "on-failure";
         RestartSec = 2;
         RuntimeDirectory = "tpm-passkey";
         RuntimeDirectoryMode = "0700";
-        StateDirectory = "tpm-passkey";
+        StateDirectory = if nv.enable then "tpm-passkey-nv" else "tpm-passkey";
         StateDirectoryMode = "0700";
       };
     };

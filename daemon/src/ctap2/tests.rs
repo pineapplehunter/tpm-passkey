@@ -293,7 +293,7 @@ fn structured_presence_context_is_bound_to_ctap_entities_not_prompts() {
 
 #[test]
 fn unreadable_credentials_never_become_an_empty_writable_store() {
-    let auth = authenticator_with_credential("example.test", vec![1]);
+    let mut auth = authenticator_with_credential("example.test", vec![1]);
     let dir = auth.store_dir.clone();
     let original = store::load_ctap2_credentials_from_dir(&dir).unwrap();
     let key_path = dir.join("integrity.hmac-key");
@@ -1957,7 +1957,7 @@ fn credential_metadata_update_rolls_back_when_storage_fails() {
 
 #[test]
 fn registration_configuration_uses_public_key_without_unlocking_passphrase() {
-    let authenticator = authenticator_with_credential("example.com", vec![1]);
+    let mut authenticator = authenticator_with_credential("example.com", vec![1]);
     assert!(matches!(
         authenticator.pcr_enrollment(),
         Err(ErrorStatus::OperationDenied)
@@ -2049,6 +2049,7 @@ fn authenticator_with_credentials(
     store::save_ctap2_credentials_to_dir(&store_dir, &stored_credentials)
         .expect("save test credentials");
     Authenticator {
+        nv: None,
         store_dir,
         tpm_path: None,
         tpm: None,

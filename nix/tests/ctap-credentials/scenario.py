@@ -164,6 +164,7 @@ def main():
     saved.write_bytes(cbor.encode([old.credential_id, new.credential_data.credential_id, dict(new.credential_data.public_key)]))
     ClientPin(ctap).set_pin("1234")
     ctap = Ctap2(device)  # Refresh capabilities after PIN setup.
+    assert ctap.info.versions == ["FIDO_2_1", "FIDO_2_0"], ctap.info.versions
     assert "uv" not in ctap.info.options
     assert ctap.info.options.get("clientPin") is True
     assert ctap.info.options.get("pinUvAuthToken") is True

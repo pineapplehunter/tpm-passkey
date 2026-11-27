@@ -79,9 +79,190 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
     let dir = std::env::temp_dir().join(format!("ctap-proto1-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut auth = Authenticator::new(dir.clone(), None);
+    exercise_client_pin(&mut auth);
+    let _ = std::fs::remove_dir_all(dir);
+}
 
+#[test]
+#[ignore = "needs dedicated swtpm; see daemon/tests/swtpm-pin-nv.sh"]
+fn swtpm_nv_ctap() -> color_eyre::Result<()> {
+    use store::nv_namespace::NvNamespace;
+    let run = PathBuf::from(std::env::var("PIN_NV_TEST_DIR")?);
+    let port = std::env::var("PIN_NV_TEST_PORT")?.parse()?;
+    let mut tpm = tpm::Tpm::connect_test_swtpm(port)?;
+    let dir = run.join("ctap-store");
+    let open = || NvNamespace::acquire(dir.clone(), 0x015100ab, [37; 32], &run);
+    let ns = open()?;
+    ns.provision_fresh(&mut tpm)?;
+    ns.update(&mut tpm, |c| {
+        c.migration = Some(migration_crypto::create_configuration("test setup phrase")?);
+        Ok(())
+    })?;
+    struct Presence;
+    impl approval::UserApproval for Presence {
+        fn approve(&self, _: &str) -> bool {
+            true
+        }
+    }
+    let mut auth = Authenticator::new_with_nv_namespace(ns, tpm, Box::new(Presence))?;
+    let cmd = |code: Ctap2Command, v: Value| {
+        let mut p = vec![code.into()];
+        ciborium::into_writer(&v, &mut p).unwrap();
+        p
+    };
+    let info = |a: &mut Authenticator| {
+        let info = response_map(&a.handle_cbor(&[4]));
+        map_bool(map_map(&info, 4).unwrap(), "clientPin").unwrap()
+    };
+    assert!(!info(&mut auth));
+    // Register two actual TPM credentials, then sign both using a continuation.
+    for id in [2u8, 3] {
+        let mc=cmd(Ctap2Command::MakeCredential,cbor!({1=>bytes([4;32]),2=>{"id"=>"example.com"},3=>{"id"=>bytes([id])},4=>[{"alg"=>-7,"type"=>"public-key"}],7=>{"rk"=>true}}).unwrap());
+        response_map(&auth.handle_cbor(&mc));
+    }
+    let ga = cmd(
+        Ctap2Command::GetAssertion,
+        cbor!({1=>"example.com",2=>bytes([3;32])}).unwrap(),
+    );
+    let database = store::credentials_database_path_in_dir(&dir);
+    let snapshot = dir.join("before-assertion");
+    std::fs::copy(&database, &snapshot)?;
+    response_map(&auth.handle_cbor(&ga));
+    // Within-generation replay is possible, but must interrupt the index-based
+    // continuation, never authorize a different/stale candidate.
+    std::fs::copy(&snapshot, &database)?;
+    assert_eq!(
+        auth.handle_cbor(&[8]),
+        error_response(ErrorStatus::NotAllowed)
+    );
+    response_map(&auth.handle_cbor(&ga));
+    response_map(&auth.handle_cbor(&[8]));
+    exercise_client_pin(&mut auth);
+    assert!(info(&mut auth));
+    let secret = EphemeralSecret::generate();
+    shared_keys(&mut auth, &secret);
+    assert_eq!(
+        auth.handle_cbor(&request(
+            cbor!({1=>1,2=>9,3=>client_key(&secret),6=>bytes([4;15]),9=>4}).unwrap()
+        )),
+        error_response(ErrorStatus::PinInvalid)
+    );
+    let retries = response_map(&auth.handle_cbor(&request(cbor!({2=>1}).unwrap())));
+    assert_eq!(map_integer(&retries, 3), Some(7));
+    // Good old PIN plus a malformed new ciphertext: restore retries, return the
+    // new-PIN error, keep the existing PIN. Bad MAC must not consume an attempt.
     let secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(&mut auth, &secret);
+    let enc = encrypt_aes_protocol(1, &aes, &Sha256::digest(b"\x005678")[..16]).unwrap();
+    let malformed = [0u8; 32];
+    let message = [malformed.as_slice(), enc.as_slice()].concat();
+    let change = |sig: Vec<u8>| {
+        request(cbor!({1=>1,2=>4,3=>client_key(&secret),4=>bytes(sig),5=>bytes(malformed),6=>bytes(&enc)}).unwrap())
+    };
+    assert_eq!(
+        auth.handle_cbor(&change(vec![0; 16])),
+        error_response(ErrorStatus::PinAuthInvalid)
+    );
+    let retries = response_map(&auth.handle_cbor(&request(cbor!({2=>1}).unwrap())));
+    assert_eq!(map_integer(&retries, 3), Some(7));
+    assert_eq!(
+        auth.handle_cbor(&change(auth_param(&mac, &message))),
+        error_response(ErrorStatus::InvalidParameter)
+    );
+    let retries = response_map(&auth.handle_cbor(&request(cbor!({2=>1}).unwrap())));
+    assert_eq!(map_integer(&retries, 3), Some(8));
+    let token = response_map(&auth.handle_cbor(&request(
+        cbor!({1=>1,2=>9,3=>client_key(&secret),6=>bytes(&enc),9=>4}).unwrap(),
+    )));
+    let token = decrypt_aes_protocol(1, &aes, map_bytes(&token, 2)).unwrap();
+    let metadata = cmd(
+        Ctap2Command::CredentialManagement,
+        cbor!({1=>1,3=>1,4=>bytes(auth_param(token.as_slice().try_into().unwrap(), &[1]))})
+            .unwrap(),
+    );
+    assert_eq!(
+        map_integer(&response_map(&auth.handle_cbor(&metadata)), 1),
+        Some(2)
+    );
+    let manage = |sub: i128, params: Value| {
+        let message = management_auth_message(sub, Some(params.as_map().unwrap()));
+        let mac = auth_param(token.as_slice().try_into().unwrap(), &message);
+        cmd(
+            Ctap2Command::CredentialManagement,
+            canonicalize_value(cbor!({1=>sub as u8,2=>params,3=>1,4=>bytes(mac)}).unwrap()),
+        )
+    };
+    let first = response_map(&auth.handle_cbor(&manage(
+        4,
+        cbor!({1=>bytes(Sha256::digest(b"example.com"))}).unwrap(),
+    )));
+    let second = response_map(&auth.handle_cbor(&cmd(
+        Ctap2Command::CredentialManagement,
+        cbor!({1=>5}).unwrap(),
+    )));
+    let user_id = super::map_bytes(map_map(&first, 6).unwrap(), "id").unwrap();
+    let update=manage(7,cbor!({2=>map_value(&first,7).unwrap().clone(),3=>{"id"=>bytes(user_id),"name"=>"updated"}}).unwrap());
+    assert_eq!(auth.handle_cbor(&update), encode_empty_response());
+    let delete = manage(
+        6,
+        cbor!({2=>map_value(&second,7).unwrap().clone()}).unwrap(),
+    );
+    assert_eq!(auth.handle_cbor(&delete), encode_empty_response());
+    drop(auth);
+    let mut tpm = tpm::Tpm::connect_test_swtpm(port)?;
+    let ns = open()?;
+    ns.read(&mut tpm, |c| {
+        assert_eq!(c.credentials.len(), 1);
+        assert_eq!(c.credentials[0].sign_count, 1);
+        assert_eq!(c.credentials[0].user_name.as_deref(), Some("updated"));
+        Ok(())
+    })?;
+    let mut auth =
+        Authenticator::new_with_nv_namespace(ns, tpm, Box::new(approval::SystemApproval))?;
+    assert_eq!(
+        auth.handle_cbor(&[7]),
+        error_response(ErrorStatus::OperationDenied)
+    );
+    assert!(info(&mut auth));
+    auth.approval = Box::new(Presence);
+    assert_eq!(auth.handle_cbor(&[7]), vec![0]);
+    assert!(!info(&mut auth));
+    assert_eq!(
+        auth.handle_cbor(&ga),
+        error_response(ErrorStatus::NoCredentials)
+    );
+    // Simulate worker loss just after a previously authorized begin. All
+    // commands fail while pending; only startup completes this durable intent.
+    auth.with_nv_management(|ns, t| {
+        let (idx, id) = ns.selector();
+        let (g, _) = t.pin_nv_status(idx, &id)?;
+        t.begin_pin_nv_reset(idx, &id, g, || Ok(()))?;
+        Ok(())
+    })?;
+    assert_eq!(
+        auth.handle_cbor(&[4]),
+        error_response(ErrorStatus::IntegrityFailure)
+    );
+    drop(auth);
+    let mut auth = Authenticator::new_with_nv_namespace(
+        open()?,
+        tpm::Tpm::connect_test_swtpm(port)?,
+        Box::new(approval::SystemApproval),
+    )?;
+    assert!(!info(&mut auth));
+    let path = store::credentials_database_path_in_dir(&dir);
+    std::fs::rename(&path, dir.join("offline"))?;
+    assert_eq!(
+        auth.handle_cbor(&[4]),
+        error_response(ErrorStatus::IntegrityFailure)
+    );
+    assert!(!path.exists());
+    Ok(())
+}
+
+fn exercise_client_pin(auth: &mut Authenticator) {
+    let secret = EphemeralSecret::generate();
+    let (aes, mac) = shared_keys(auth, &secret);
     let original = b"1\x0034";
     let mut padded = original.to_vec();
     padded.resize(64, 0);
@@ -96,7 +277,7 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
     assert_eq!(set, vec![0, 0xa0]);
 
     let change_secret = EphemeralSecret::generate();
-    let (aes, mac) = shared_keys(&mut auth, &change_secret);
+    let (aes, mac) = shared_keys(auth, &change_secret);
     let replacement = b"\x005678";
     let mut new_pin = replacement.to_vec();
     new_pin.resize(64, 0);
@@ -114,7 +295,7 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
     assert_eq!(changed, vec![0, 0xa0]);
 
     let token_secret = EphemeralSecret::generate();
-    let (aes, _) = shared_keys(&mut auth, &token_secret);
+    let (aes, _) = shared_keys(auth, &token_secret);
     let new_hash = Sha256::digest(replacement);
     let encrypted_hash = encrypt_aes_protocol(1, &aes, &new_hash[..16]).unwrap();
     let token_response = auth.handle_cbor(&request(
@@ -157,5 +338,4 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
         ),
         Err(ErrorStatus::PinAuthInvalid)
     );
-    let _ = std::fs::remove_dir_all(dir);
 }

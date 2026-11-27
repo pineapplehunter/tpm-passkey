@@ -59,25 +59,22 @@ fn check_pcr_stale(
     )
 }
 
-fn list_credentials(
-    store_dir: &Path,
-    tx: Option<&ctap2::TpmCmdSender>,
-    deadline: Instant,
-) -> Result<Value> {
-    let credentials = store::load_ctap2_credentials_from_dir(store_dir)?;
-    let summaries: HashMap<_, _> = store::load_credential_summaries_from_dir(store_dir)?
+mod backend;
+use backend::{Backend, Legacy};
+
+fn list_credentials(db: &mut impl Backend, deadline: Instant) -> Result<Value> {
+    let credentials = db.credentials()?;
+    let summaries: HashMap<_, _> = db
+        .summaries()?
         .into_iter()
-        .map(|summary| (summary.id.clone(), summary))
+        .map(|s| (s.id.clone(), s))
         .collect();
     let mut creds = Vec::with_capacity(credentials.len());
     for credential in &credentials {
         let summary = summaries
             .get(&credential.id)
             .ok_or_else(|| eyre!("credential is missing listing metadata"))?;
-        let pcr_stale = credential
-            .policy
-            .as_ref()
-            .and_then(|policy| check_pcr_stale(tx, policy, deadline));
+        let pcr_stale = db.stale(credential, deadline);
         let pcr_indices = summary
             .policy_selection
             .as_deref()
@@ -102,13 +99,14 @@ fn list_credentials(
     Ok(cbor!({ "credentials" => creds }).unwrap())
 }
 
-fn credential_info(store_dir: &Path, local_id: u64) -> Result<Value> {
-    let summaries = store::load_credential_summaries_from_dir(store_dir)?;
+fn credential_info(db: &impl Backend, local_id: u64) -> Result<Value> {
+    let summaries = db.summaries()?;
     let summary = summaries
         .iter()
         .find(|summary| u64::try_from(summary.local_id).ok() == Some(local_id))
         .ok_or(ManagementError::NotFound)?;
-    let credential = store::load_ctap2_credentials_from_dir(store_dir)?
+    let credential = db
+        .credentials()?
         .into_iter()
         .find(|credential| credential.id == summary.id)
         .ok_or_else(|| eyre!("credential metadata is inconsistent"))?;
@@ -156,8 +154,7 @@ struct PcrPolicyUpdate<'a> {
 }
 
 fn update_pcr_policies(
-    store_dir: &Path,
-    tx: Option<&ctap2::TpmCmdSender>,
+    db: &mut impl Backend,
     update: PcrPolicyUpdate<'_>,
     deadline: Instant,
 ) -> Result<Value> {
@@ -177,25 +174,19 @@ fn update_pcr_policies(
 
     // Authentication and configuration checks are independent of the target
     // list, including an empty store or a client selecting no credentials.
-    let _guard = store::credential_mutation_guard_until(deadline)?;
+
     if matches!(
         default_policy_change,
         super::DefaultPcrPolicyChange::Set { .. }
-    ) && store::load_migration_config(store_dir)?.is_none()
+    ) && db.config()?.is_none()
     {
         return Err(ManagementError::SetupRequired.into());
     }
-    execute(
-        tx,
-        ctap2::TpmCommand::VerifyMigrationPassphrase {
-            passphrase: Zeroizing::new(passphrase.to_owned()),
-        },
-        deadline,
-    )?;
+    db.verify(passphrase, deadline)?;
 
     // The snapshot and every update/default mutation belong to this one locked
     // request, so "all" never means a stale client-side list.
-    let credentials = store::load_ctap2_credentials_from_dir(store_dir)?;
+    let credentials = db.credentials()?;
     let ids: Vec<Vec<u8>> = match target {
         None | Some(CredentialTarget::All { all: true }) => credentials
             .iter()
@@ -203,6 +194,11 @@ fn update_pcr_policies(
             .collect(),
         Some(CredentialTarget::All { all: false }) => {
             return Err(eyre!("--all must be explicitly set to true"));
+        }
+        Some(CredentialTarget::Ids { credential_ids })
+            if credential_ids.len() > 128 || credential_ids.iter().any(|id| id.len() > 2048) =>
+        {
+            return Err(eyre!("policy credential target exceeds input limits"));
         }
         Some(CredentialTarget::Ids { credential_ids }) => credential_ids
             .iter()
@@ -239,20 +235,19 @@ fn update_pcr_policies(
         let pcr_indices = match new_indices {
             Some([]) => None,
             Some(indices) => Some(indices.to_vec()),
-            None => credential
-                .policy
-                .as_ref()
-                .and_then(|policy| tpm::pcr_indices_from_selection(&policy.selection).ok()),
+            None => match credential.policy.as_ref().map(|p| p.selection.as_str()) {
+                Some("none") | None => None,
+                Some(s) => match tpm::pcr_indices_from_selection(s) {
+                    Ok(indices) => Some(indices),
+                    Err(_) => {
+                        all_succeeded = false;
+                        results.push(cbor!({"credential" => id_hex, "status" => "error", "error" => ManagementError::InvalidPolicy.to_string()}).unwrap());
+                        continue;
+                    }
+                },
+            },
         };
-        let result = execute(
-            tx,
-            ctap2::TpmCommand::PcrPolicyUpdate(ctap2::PcrPolicyUpdateCommand {
-                credential_id: id,
-                pcr_indices,
-                passphrase: Zeroizing::new(passphrase.to_owned()),
-            }),
-            deadline,
-        );
+        let result = db.update_policy(id, pcr_indices, passphrase, deadline);
         match result {
             Ok(()) => results.push(cbor!({"credential" => id_hex, "status" => "ok"}).unwrap()),
             Err(error) => {
@@ -277,11 +272,11 @@ fn update_pcr_policies(
         match default_policy_change {
             super::DefaultPcrPolicyChange::Keep => false,
             super::DefaultPcrPolicyChange::Set { pcr_indices } => {
-                store::save_default_pcr_policy(store_dir, pcr_indices)?;
+                db.set_default(Some(pcr_indices))?;
                 true
             }
             super::DefaultPcrPolicyChange::Disable => {
-                store::clear_default_pcr_policy(store_dir)?;
+                db.set_default(None)?;
                 true
             }
         }
@@ -292,8 +287,7 @@ fn update_pcr_policies(
 }
 
 fn dispatch_result(
-    store_dir: &Path,
-    tx: Option<&ctap2::TpmCmdSender>,
+    db: &mut impl Backend,
     request: &ManagementRequest,
     deadline: Instant,
 ) -> Result<Value> {
@@ -301,17 +295,16 @@ fn dispatch_result(
         return Err(ManagementError::Timeout.into());
     }
     match request {
-        ManagementRequest::ListCredentials => list_credentials(store_dir, tx, deadline),
-        ManagementRequest::CredentialInfo { local_id } => credential_info(store_dir, *local_id),
+        ManagementRequest::ListCredentials => list_credentials(db, deadline),
+        ManagementRequest::CredentialInfo { local_id } => credential_info(db, *local_id),
         ManagementRequest::SetupMigration {
             passphrase,
             pcr_indices,
         } => {
-            let _guard = store::credential_mutation_guard_until(deadline)?;
-            if store::load_migration_config(store_dir)?.is_some() {
+            if db.config()?.is_some() {
                 return Err(ManagementError::AlreadyConfigured.into());
             }
-            if !store::load_ctap2_credentials_from_dir(store_dir)?.is_empty() {
+            if !db.credentials()?.is_empty() {
                 return Err(ManagementError::CredentialsRemain.into());
             }
             if let Some(indices) = pcr_indices {
@@ -323,7 +316,7 @@ fn dispatch_result(
             if Instant::now() >= deadline {
                 return Err(ManagementError::Timeout.into());
             }
-            store::save_migration_setup(store_dir, &config, pcr_indices.as_deref())?;
+            db.setup(config, pcr_indices.as_deref())?;
             Ok(cbor!({"status" => "migration configured", "pcr_indices" => pcr_indices}).unwrap())
         }
         ManagementRequest::MigrateCredentials {
@@ -344,8 +337,7 @@ fn dispatch_result(
                 }
             };
             update_pcr_policies(
-                store_dir,
-                tx,
+                db,
                 PcrPolicyUpdate {
                     passphrase,
                     new_indices: pcr_indices.as_deref(),
@@ -360,30 +352,19 @@ fn dispatch_result(
             old_passphrase,
             new_passphrase,
         } => {
-            let _guard = store::credential_mutation_guard_until(deadline)?;
-            execute(
-                tx,
-                ctap2::TpmCommand::SetMigrationPassphrase {
-                    old_passphrase: old_passphrase.clone(),
-                    new_passphrase: new_passphrase.clone(),
-                },
+            db.rotate(
+                old_passphrase.as_deref().map(String::as_str),
+                new_passphrase,
                 deadline,
             )?;
             Ok(cbor!({ "status" => "migration passphrase updated" }).unwrap())
         }
         ManagementRequest::VerifyMigrationPassphrase { passphrase } => {
-            execute(
-                tx,
-                ctap2::TpmCommand::VerifyMigrationPassphrase {
-                    passphrase: passphrase.clone(),
-                },
-                deadline,
-            )?;
+            db.verify(passphrase, deadline)?;
             Ok(cbor!({ "status" => "migration passphrase verified; enrollment does not require unlock" }).unwrap())
         }
         ManagementRequest::MigratePcrReference { passphrase } => update_pcr_policies(
-            store_dir,
-            tx,
+            db,
             PcrPolicyUpdate {
                 passphrase,
                 new_indices: None,
@@ -399,8 +380,7 @@ fn dispatch_result(
             credential_target,
             default_policy_change,
         } => update_pcr_policies(
-            store_dir,
-            tx,
+            db,
             PcrPolicyUpdate {
                 passphrase,
                 new_indices: Some(pcr_indices),
@@ -411,23 +391,21 @@ fn dispatch_result(
             deadline,
         ),
         ManagementRequest::SetDefaultPcrPolicy { pcr_indices } => {
-            let _guard = store::credential_mutation_guard_until(deadline)?;
             tpm::pcr_selection_for_indices(pcr_indices)
                 .map_err(|_| ManagementError::InvalidPolicy)?;
-            if store::load_migration_config(store_dir)?.is_none() {
+            if db.config()?.is_none() {
                 return Err(ManagementError::SetupRequired.into());
             }
-            store::save_default_pcr_policy(store_dir, pcr_indices)?;
+            db.set_default(Some(pcr_indices))?;
             Ok(cbor!({ "pcr_indices" => pcr_indices }).unwrap())
         }
         ManagementRequest::DisableDefaultPcrPolicy => {
-            let _guard = store::credential_mutation_guard_until(deadline)?;
-            store::clear_default_pcr_policy(store_dir)?;
+            db.set_default(None)?;
             Ok(cbor!({ "status" => "PCR binding disabled for future registrations" }).unwrap())
         }
         ManagementRequest::ShowConfig => {
-            let default_pcr_policy = store::load_default_pcr_policy(store_dir)?;
-            let migration_configured = store::load_migration_config(store_dir)?.is_some();
+            let default_pcr_policy = db.default_pcrs()?;
+            let migration_configured = db.config()?.is_some();
             Ok(cbor!({
                 "default_pcr_policy" => default_pcr_policy,
                 "migration_configured" => migration_configured,
@@ -457,7 +435,59 @@ pub(crate) fn dispatch_until(
     request: &ManagementRequest,
     deadline: Instant,
 ) -> ManagementResponse {
-    match dispatch_result(store_dir, tx, request, deadline) {
+    response((|| {
+        let _guard = if is_mutation(request) {
+            Some(store::credential_mutation_guard_until(deadline)?)
+        } else {
+            None
+        };
+        dispatch_result(&mut Legacy { dir: store_dir, tx }, request, deadline)
+    })())
+}
+
+fn is_mutation(request: &ManagementRequest) -> bool {
+    !matches!(
+        request,
+        ManagementRequest::ListCredentials
+            | ManagementRequest::CredentialInfo { .. }
+            | ManagementRequest::ShowConfig
+            | ManagementRequest::VerifyMigrationPassphrase { .. }
+    )
+}
+
+pub(crate) fn dispatch_nv_until(
+    ns: &store::nv_namespace::NvNamespace,
+    tpm: &mut tpm::Tpm,
+    request: &ManagementRequest,
+    deadline: Instant,
+) -> ManagementResponse {
+    response((|| {
+        check_deadline(deadline)?;
+        ns.transaction(
+            tpm,
+            is_mutation(request),
+            Some(deadline),
+            |state, tpm, now| {
+                check_deadline(deadline)?;
+                let result =
+                    dispatch_result(&mut backend::Nv { state, tpm, now }, request, deadline)?;
+                check_deadline(deadline)?;
+                Ok(result)
+            },
+        )
+    })())
+}
+
+fn check_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        Err(ManagementError::Timeout.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn response(result: Result<Value>) -> ManagementResponse {
+    match result {
         Ok(result) => ManagementResponse {
             ok: true,
             error: None,
@@ -833,7 +863,7 @@ mod tests {
                 let _ = reply.send(Ok(()));
             }
         });
-        let result = dispatch_result(
+        let result = dispatch_until(
             &dir,
             Some(&tx),
             &ManagementRequest::UpdatePcrPolicy {
@@ -846,6 +876,7 @@ mod tests {
             },
             Instant::now() + std::time::Duration::from_secs(30),
         )
+        .result
         .expect("policy update should return partial outcomes");
         let results = crate::management::value_get(&result, "results")
             .unwrap()
