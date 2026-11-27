@@ -120,8 +120,18 @@ fn swtpm_nv_ctap() -> color_eyre::Result<()> {
     assert!(!info(&mut auth));
     // Register two actual TPM credentials, then sign both using a continuation.
     for id in [2u8, 3] {
-        let mc=cmd(Ctap2Command::MakeCredential,cbor!({1=>bytes([4;32]),2=>{"id"=>"example.com"},3=>{"id"=>bytes([id])},4=>[{"alg"=>-7,"type"=>"public-key"}],7=>{"rk"=>true}}).unwrap());
-        response_map(&auth.handle_cbor(&mc));
+        let mc = cmd(
+            Ctap2Command::MakeCredential,
+            cbor!({
+                1 => bytes([4; 32]), 2 => {"id" => "example.com"}, 3 => {"id" => bytes([id])},
+                4 => [{"alg" => -7, "type" => "public-key"}],
+                6 => {"hmac-secret" => false}, 7 => {"rk" => true}
+            })
+            .unwrap(),
+        );
+        let registered = response_map(&auth.handle_cbor(&mc));
+        // An explicit false from the platform requests no signed extension output.
+        assert_eq!(map_bytes(&registered, 2)[32], 0x41); // UP + AT, not ED
     }
     let ga = cmd(
         Ctap2Command::GetAssertion,

@@ -497,8 +497,9 @@ impl Authenticator {
         let hmac_requested =
             match extensions.and_then(|map| cbor_codec::map_value(map, "hmac-secret")) {
                 None => false,
-                Some(Value::Bool(true)) => true,
-                Some(Value::Bool(false)) => return Err(ErrorStatus::InvalidParameter),
+                // §12.7 requests this extension with true. Firefox may send an
+                // explicit false for an ordinary registration; treat it as absent.
+                Some(Value::Bool(requested)) => *requested,
                 Some(_) => return Err(ErrorStatus::CborUnexpectedType),
             };
         let cred_protect = extensions.and_then(|map| cbor_codec::map_value(map, "credProtect"));

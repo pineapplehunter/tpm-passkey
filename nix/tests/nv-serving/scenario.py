@@ -13,6 +13,8 @@ import cbor2
 from fido2.cose import CoseKey
 from fido2.ctap import CtapError
 from fido2.ctap2 import ClientPin, CredentialManagement, Ctap2
+from fido2.ctap2.extensions import HmacSecretExtension
+from fido2.webauthn import PublicKeyCredentialRequestOptions
 from fido2.hid import CtapHidDevice
 from tpm_test_bus import management, wait_for_agent
 
@@ -43,25 +45,49 @@ def backup(source, destination):
             src.backup(dst)
 
 
-def assertion(ctap, pin=None, token=None):
+def assertion(ctap, pin=None, token=None, extensions=None):
     challenge = os.urandom(32)
     auth = {}
-    if pin is not None:
+    if token is not None:
         auth = dict(pin_uv_param=pin.protocol.authenticate(token, challenge),
                     pin_uv_protocol=pin.protocol.VERSION)
     response = ctap.get_assertion(RP, challenge, allow_list=[{
         'type': 'public-key', 'id': (FIXTURE / 'credential.id').read_bytes(),
-    }], options={'up': True}, **auth)
+    }], extensions=extensions, options={'up': True}, **auth)
     key = CoseKey.parse(cbor2.loads((FIXTURE / 'pubkey.cbor').read_bytes()))
     response.verify(challenge, key)
-    assert response.auth_data.is_user_present() and response.auth_data.is_user_verified()
+    assert response.auth_data.is_user_present()
+    assert response.auth_data.is_user_verified() == (token is not None)
     assert response.auth_data.rp_id_hash == hashlib.sha256(RP.encode()).digest()
+    return response
 
 
-def check_credential(ctap, pin):
-    token = pin.get_pin_token('5678', permissions=ClientPin.PERMISSION.GET_ASSERTION,
-                              permissions_rpid=RP)
-    assertion(ctap, pin=pin, token=token)
+def check_credential(ctap, pin, after_reboot):
+    # Level 2 hides this resident credential without a list and without UV,
+    # but permits the same explicit ID even without a PIN token (§12.1).
+    expect_status(CtapError.ERR.NO_CREDENTIALS,
+                  lambda: ctap.get_assertion(RP, os.urandom(32)))
+    # Exercise python-fido2's extension processor: fresh key agreement per
+    # call, fixed salt. Verify the signed ciphertext before decrypting it.
+    fingerprints = []
+    for verified in (False, True):
+        authorization = (pin.get_pin_token('5678', permissions=ClientPin.PERMISSION.GET_ASSERTION,
+                                           permissions_rpid=RP) if verified else None)
+        options = PublicKeyCredentialRequestOptions(
+            challenge=os.urandom(32), rp_id=RP,
+            extensions={'hmacGetSecret': {'salt1': bytes(range(32))}},
+        )
+        processor = HmacSecretExtension(allow_hmac_secret=True).get_assertion(ctap, options, pin.protocol)
+        response = assertion(ctap, pin, authorization, processor.prepare_inputs(None, authorization))
+        secret = processor.prepare_outputs(response, authorization)['hmacGetSecret']
+        assert len(secret.output1) == 32 and not secret.output2
+        fingerprints.append(hashlib.sha256(secret.output1).hexdigest())
+    assert fingerprints[0] != fingerprints[1]
+    saved = FIXTURE / 'extension-hashes.json'
+    if after_reboot:
+        assert fingerprints == json.loads(saved.read_text())
+    else:
+        saved.write_text(json.dumps(fingerprints))
     assert pin.get_pin_retries()[0] == 8
     token = pin.get_pin_token('5678', permissions=ClientPin.PERMISSION.CREDENTIAL_MGMT)
     cm = CredentialManagement(ctap, pin.protocol, token)
@@ -123,8 +149,8 @@ def main(phase):
             assert ctap.client_pin(other, 2)[1] == unchanged
         elif phase == 'retries':
             assert ctap.info.options['clientPin'] is True and pin.get_pin_retries()[0] == 7
-        elif phase == 'use':
-            check_credential(ctap, pin)
+        elif phase in ('use', 'use-after-reboot'):
+            check_credential(ctap, pin, after_reboot=phase == 'use-after-reboot')
         elif phase in ('deny-reset', 'reset'):
             if phase == 'deny-reset':
                 expect_status(CtapError.ERR.OPERATION_DENIED, ctap.reset)

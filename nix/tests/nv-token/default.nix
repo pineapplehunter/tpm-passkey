@@ -4,6 +4,7 @@ pkgs.testers.runNixOSTest {
   extraPythonPackages = ps: [ (ps.callPackage ../python-package.nix { }) ];
   nodes.machine = {
     imports = [ (import ../machine.nix { inherit pkgs package; }) ];
+    environment.systemPackages = [ pkgs.libfido2 ];
     boot.kernelModules = [ "uhid" ];
     services.tpm-passkey.nv = {
       enable = true;
@@ -19,6 +20,6 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl start tpm-passkey-provision-nv", timeout=45)
     env.start()
     env.setup_migration()
-    machine.succeed("python3 ${./scenario.py}", timeout=100)
+    machine.succeed("python3 ${./scenario.py}", timeout=130)
   '';
 }

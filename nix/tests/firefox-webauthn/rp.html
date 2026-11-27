@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local WebAuthn smoke test</title>
+<button id="register">Register security key</button>
+<button id="login">Sign in</button>
+<script>
+for (const button of document.querySelectorAll('button')) {
+  button.onclick = async () => {
+    try {
+      if (!isSecureContext || !navigator.userActivation.isActive) {
+        throw new Error('Expected a user gesture in a secure context');
+      }
+      const options = JSON.parse(button.dataset.options);
+      const credential = button.id === 'register'
+        ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options)})
+        : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options)});
+      button.dataset.result = JSON.stringify({response: credential.toJSON()});
+    } catch (error) {
+      button.dataset.result = JSON.stringify({error: String(error)});
+    }
+  };
+}
+</script>
+</html>

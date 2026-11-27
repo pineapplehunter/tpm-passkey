@@ -46,7 +46,7 @@ pkgs.testers.runNixOSTest {
     config = machine.succeed('runuser -u alice -- tpm-passkey config show', timeout=20)
     assert 'migration_configured' in config and 'true' in config, config
     phase('configure')
-    machine.succeed(f'python3 ${../register.py} {fixture} nv.example.test alice alice register true 5678', timeout=60)
+    machine.succeed(f'python3 ${../register.py} {fixture} nv.example.test alice alice register true 5678 --extensions', timeout=60)
     def listing():
         return json.loads(machine.succeed('runuser -u alice -- tpm-passkey list --json', timeout=20))
     rows = listing()
@@ -62,7 +62,7 @@ pkgs.testers.runNixOSTest {
     env.start()
     phase('retries')
     assert listing() == rows
-    phase('use')
+    phase('use-after-reboot')
     phase('snapshot')
     phase('deny-reset')
     assert listing() == rows

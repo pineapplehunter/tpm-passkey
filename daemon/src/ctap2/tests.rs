@@ -363,18 +363,27 @@ fn registration_and_assertion_reload_failures_preserve_last_trusted_state() {
 }
 
 #[test]
-fn malformed_cred_protect_never_creates_an_unprotected_credential() {
+fn malformed_extension_values_are_rejected_before_enrollment() {
     let mut auth = Authenticator::default();
-    for (input, expected) in [
-        (Value::from(0), ErrorStatus::InvalidParameter),
-        (Value::from(4), ErrorStatus::InvalidParameter),
-        (Value::from(true), ErrorStatus::CborUnexpectedType),
+    for (extension, input, expected) in [
+        ("credProtect", Value::from(0), ErrorStatus::InvalidParameter),
+        ("credProtect", Value::from(4), ErrorStatus::InvalidParameter),
+        (
+            "credProtect",
+            Value::from(true),
+            ErrorStatus::CborUnexpectedType,
+        ),
+        (
+            "hmac-secret",
+            Value::from(0),
+            ErrorStatus::CborUnexpectedType,
+        ),
     ] {
         let body = ctap_request(
             Ctap2Command::MakeCredential,
             cbor!({
                 1 => bytes([0; 32]), 2 => {"id" => "example.test"}, 3 => {"id" => bytes([1])},
-                4 => [{"type" => "public-key", "alg" => -7}], 6 => {"credProtect" => input}
+                4 => [{"type" => "public-key", "alg" => -7}], 6 => {extension => input}
             })
             .unwrap(),
         );

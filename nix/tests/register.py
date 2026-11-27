@@ -25,17 +25,24 @@ try:
         )
         pin_uv_param = client_pin.protocol.authenticate(token, client_data_hash)
         pin_uv_protocol = client_pin.protocol.VERSION
+    extensions = None
+    if "--extensions" in sys.argv[7:]:
+        extensions = {"credProtect": 2, "hmac-secret": True}
+        assert set(extensions).issubset(ctap.info.extensions)
     print("python smoke: calling make_credential rk=" + str(rk), file=sys.stderr, flush=True)
     attestation = ctap.make_credential(
         client_data_hash,
         {"id": rp_id, "name": rp_id},
         {"id": user_id.encode(), "name": user_name, "displayName": user_name},
         [{"type": "public-key", "alg": -7}],
+        extensions=extensions,
         options={"rk": rk, "up": True, "uv": False},
         pin_uv_param=pin_uv_param,
         pin_uv_protocol=pin_uv_protocol,
     )
     print("python smoke: make_credential returned", file=sys.stderr, flush=True)
+    if extensions:
+        assert attestation.auth_data.extensions == extensions
     credential_data = attestation.auth_data.credential_data
     Path(workdir, "credential.id").write_bytes(credential_data.credential_id)
     with Path(workdir, "pubkey.cbor").open("wb") as stream:

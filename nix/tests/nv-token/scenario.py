@@ -1,4 +1,6 @@
 """Permissioned PIN tokens over the NV daemon's CTAPHID endpoint (swtpm)."""
+import base64
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -115,6 +117,23 @@ with next(CtapHidDevice.list_devices()) as device:
     old_metadata = metadata(pin, '1234')
     pin.change_pin('1234', '5678')
     status(invalid, old_metadata)
+
+# Use stock libfido2, not fido2-manage's bundled fido2-token2. A private
+# stdin pipe in a detached guest process supplies the disposable fixture PIN.
+def fido2_token(*args, with_pin=False):
+    pin = '5678\n' if with_pin else None
+    return subprocess.run(['fido2-token', *args], input=pin, text=True,
+                          stdout=subprocess.PIPE, check=True, start_new_session=True,
+                          timeout=10).stdout.splitlines()
+
+
+listing, = fido2_token('-L')
+path = listing.split(':', 1)[0]
+assert path.startswith('/dev/hidraw'), path
+assert 'version strings: FIDO_2_1, FIDO_2_0' in fido2_token('-I', path)
+rp, = fido2_token('-L', '-r', path, with_pin=True)
+assert rp.split()[1:] == [base64.b64encode(hashlib.sha256(RP.encode()).digest()).decode(), RP]
+assert 'existing rk(s): 2' in fido2_token('-I', '-c', path, with_pin=True)
 
 # Reset is power-up-window limited. Restart first, *then* obtain and use the
 # token, so restart cannot account for the stale token rejection after reset.
