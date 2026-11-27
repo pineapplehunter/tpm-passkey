@@ -476,6 +476,13 @@ mod tests {
     use super::*;
     use p256::elliptic_curve::sec1::ToSec1Point;
 
+    // Private stores still share the production mutation lock. Queue these tests
+    // before setup or deadline measurement, without masking intra-test contention.
+    fn mutation_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mock_worker(result: ctap2::TpmCmdResult) -> ctap2::TpmCmdSender {
         let (tx, rx) = mpsc::channel::<(ctap2::TpmCommand, mpsc::Sender<ctap2::TpmCmdResult>)>();
         std::thread::spawn(move || {
@@ -515,6 +522,7 @@ mod tests {
 
     #[test]
     fn registration_side_mutation_guard_never_waits_for_management() {
+        let _test_guard = mutation_test_guard();
         let _guard = store::credential_mutation_guard_until(
             Instant::now() + std::time::Duration::from_secs(30),
         )
@@ -524,6 +532,7 @@ mod tests {
 
     #[test]
     fn every_mutation_lock_wait_obeys_deadline_without_sending_or_writing() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("lock-deadline-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _guard = store::credential_mutation_guard_until(
@@ -574,6 +583,7 @@ mod tests {
 
     #[test]
     fn errors_are_actionable_but_do_not_forward_worker_or_storage_details() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("safe-errors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let missing = dispatch(
@@ -670,6 +680,7 @@ mod tests {
 
     #[test]
     fn migration_setup_is_one_time_authenticated_and_reports_status() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("migration-setup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let response = dispatch(
@@ -707,6 +718,7 @@ mod tests {
 
     #[test]
     fn migration_skips_pcr_disabled_credentials_but_all_policy_update_visits_them() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("disabled-credential-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -769,6 +781,7 @@ mod tests {
 
     #[test]
     fn timed_out_policy_update_reports_partial_outcomes_without_changing_default() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("policy-timeout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -863,6 +876,7 @@ mod tests {
 
     #[test]
     fn migration_does_not_change_default_when_a_selected_credential_is_missing() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("migration-partial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -904,6 +918,7 @@ mod tests {
 
     #[test]
     fn default_policy_can_be_set_or_disabled_with_no_credentials_after_authentication() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("empty-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -943,6 +958,7 @@ mod tests {
 
     #[test]
     fn failed_passphrase_validation_preserves_default_even_with_no_targets() {
+        let _test_guard = mutation_test_guard();
         let dir = std::env::temp_dir().join(format!("bad-passphrase-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -978,6 +994,7 @@ mod tests {
 
     #[test]
     fn enabling_requires_migration_but_existing_defaults_are_preserved_until_disabled() {
+        let _test_guard = mutation_test_guard();
         let mut id = [0; 8];
         getrandom::fill(&mut id).unwrap();
         let dir = std::env::temp_dir().join(format!("pcr-config-{}", hex::encode(id)));

@@ -51,8 +51,13 @@ fn accepts_all_float_widths_and_preserves_authenticated_parameter_bytes() {
 fn rejects_requests_exceeding_the_advertised_message_size() {
     let store = std::env::temp_dir().join(format!("ctap-message-limit-{}", std::process::id()));
     let mut authenticator = Authenticator::new(store, None);
-    assert_eq!(
-        authenticator.handle_cbor(&vec![0; MAX_MSG_SIZE + 1]),
-        vec![0x39]
-    );
+    for (size, expected_status) in [(MAX_MSG_SIZE, 0x00), (MAX_MSG_SIZE + 1, 0x39)] {
+        // ClientPIN/getPINRetries with one unknown byte-string parameter. Both
+        // requests are canonical; only the latter exceeds the advertised size.
+        let mut request = vec![Ctap2Command::ClientPin.into(), 0xa2, 2, 1, 23, 0x59];
+        let padding = u16::try_from(size - request.len() - 2).unwrap();
+        request.extend_from_slice(&padding.to_be_bytes());
+        request.resize(size, 0);
+        assert_eq!(authenticator.handle_cbor(&request)[0], expected_status);
+    }
 }

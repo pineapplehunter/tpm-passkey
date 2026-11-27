@@ -241,6 +241,18 @@ pub fn load_credential_summaries_from_dir(
     block_on_store(load_credential_summaries_async(dir.as_ref()))
 }
 
+pub(crate) fn is_storage_full(report: &color_eyre::Report) -> bool {
+    report.chain().any(|cause| {
+        // SQLx exposes SQLite's numeric result code as a decimal string.
+        if let Some(sqlx::Error::Database(db)) = cause.downcast_ref::<sqlx::Error>() {
+            return db.code().as_deref() == Some("13"); // SQLITE_FULL
+        }
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| matches!(io.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
+    })
+}
+
 pub fn save_ctap2_credentials(credentials: &[StoredCtap2Credential]) -> Result<()> {
     save_ctap2_credentials_to_dir(dev_store_dir(), credentials)
 }

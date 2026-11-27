@@ -202,6 +202,26 @@ fn make_and_get_distinguish_wrong_required_type_from_missing_parameter() {
 }
 
 #[test]
+fn make_credential_ignores_legacy_icons_and_unknown_members() {
+    let mut auth = Authenticator::default();
+    auth.credentials.push(credential());
+    auth.approval = Box::new(Outcome(approval::ApprovalOutcome::Approved));
+    let request = cbor!({
+        1 => byte_string([0; 32]),
+        2 => {"id" => "example.test", "icon" => false},
+        3 => {"id" => byte_string([2]), "icon" => 0, "future" => [1]},
+        4 => [{"alg" => -7, "type" => "public-key"}],
+        5 => [{"id" => byte_string([1]), "type" => "public-key"}],
+        42 => true,
+    })
+    .unwrap();
+    assert_eq!(
+        auth.make_credential(&body(request)),
+        Err(ErrorStatus::CredentialExcluded)
+    );
+}
+
+#[test]
 fn protocol_without_auth_param_does_not_require_a_token() {
     let mut auth = Authenticator::default();
     assert_eq!(

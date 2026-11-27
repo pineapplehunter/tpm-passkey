@@ -1316,6 +1316,11 @@ fn credential_descriptor_lists_require_nonempty_public_key_descriptors() {
 
 #[test]
 fn make_credential_validates_every_algorithm_entry() {
+    let wrong_type = cbor!({ "type" => "public-key", "alg" => "-7" }).unwrap();
+    assert_eq!(
+        validate_pub_key_cred_params(&[wrong_type]),
+        Err(ErrorStatus::CborUnexpectedType)
+    );
     let valid = cbor!({ "type" => "public-key", "alg" => -7 }).expect("valid algorithm entry");
     let malformed = cbor!({ "type" => "public-key" }).expect("malformed algorithm entry");
     assert_eq!(
@@ -1626,7 +1631,10 @@ fn malformed_allow_list_and_exclude_list_are_rejected() {
         })
         .expect("malformed exclude-list request"),
     );
-    assert_eq!(authenticator.handle_cbor(&make_credential)[0], 0x12);
+    assert_eq!(
+        authenticator.handle_cbor(&make_credential),
+        error_response(ErrorStatus::CborUnexpectedType)
+    );
 
     let get_assertion = ctap_request(
         Ctap2Command::GetAssertion,
@@ -1637,7 +1645,10 @@ fn malformed_allow_list_and_exclude_list_are_rejected() {
         })
         .expect("malformed allow-list request"),
     );
-    assert_eq!(authenticator.handle_cbor(&get_assertion)[0], 0x12);
+    assert_eq!(
+        authenticator.handle_cbor(&get_assertion),
+        error_response(ErrorStatus::CborUnexpectedType)
+    );
 }
 
 #[test]
@@ -1792,6 +1803,67 @@ fn assertion_continuation_is_invalidated_by_expired_tokens_and_interruption() {
         Err(ErrorStatus::NotAllowed)
     );
     std::fs::remove_dir_all(&authenticator.store_dir).unwrap();
+}
+
+#[test]
+fn management_edits_check_auth_presence_then_fields_then_protocol() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    for sub in [6, 7] {
+        for (body, expected) in [
+            (cbor!({1 => sub, 3 => 99}), ErrorStatus::PuatRequired),
+            (
+                cbor!({1 => sub, 2 => {}, 3 => 99, 4 => bytes(vec![0])}),
+                ErrorStatus::MissingParameter,
+            ),
+            // Present descriptor and user with an unrecognized descriptor type:
+            // unsupported protocol takes precedence over descriptor semantics.
+            (
+                cbor!({1 => sub, 2 => {2 => {"id" => bytes(vec![1]), "type" => "other"}, 3 => {"id" => bytes(vec![1])}}, 3 => 99, 4 => bytes(vec![0])}),
+                ErrorStatus::InvalidParameter,
+            ),
+        ] {
+            assert_eq!(
+                auth.handle_cbor(&ctap_request(
+                    Ctap2Command::CredentialManagement,
+                    body.unwrap()
+                )),
+                error_response(expected)
+            );
+        }
+    }
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
+}
+
+#[test]
+fn credential_metadata_update_rolls_back_on_sqlite_full() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    let old = auth.credentials[0].clone();
+    let persisted = store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap();
+    // Exhaust an AUTOINCREMENT rowid rather than exhausting the host disk.
+    // SQLite itself returns SQLITE_FULL during the transaction's keyslot insert.
+    let path = store::credentials_database_path_in_dir(&auth.store_dir);
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+        let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        assert_eq!(sqlx::query("UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'credential_keyslots'").execute(&db).await.unwrap().rows_affected(), 1);
+        db.close().await;
+    });
+    let token = install_credential_management_token(&mut auth, None);
+    let params = cbor_map(cbor!({2 => {"type" => "public-key", "id" => bytes(old.id.clone())}, 3 => {"id" => bytes(old.user_handle.clone()), "name" => "changed"}}).unwrap());
+    assert_eq!(
+        auth.handle_cbor(&credential_management_request(
+            &token,
+            7,
+            Some(params),
+            true
+        )),
+        error_response(ErrorStatus::KeyStoreFull)
+    );
+    assert_eq!(auth.credentials[0], old);
+    assert_eq!(
+        store::load_ctap2_credentials_from_dir(&auth.store_dir).unwrap(),
+        persisted
+    );
+    std::fs::remove_dir_all(auth.store_dir).unwrap();
 }
 
 #[test]

@@ -994,6 +994,13 @@ impl Authenticator {
         if !(1..=7).contains(&sub_command) {
             return Err(ErrorStatus::InvalidSubcommand);
         }
+        // Any operation other than a continuation interrupts enumeration.
+        if !matches!(sub_command, 3 | 5) {
+            self.management = None;
+        }
+        if matches!(sub_command, 6 | 7) && map_value(&request, 4).is_none() {
+            return Err(ErrorStatus::PuatRequired);
+        }
         let params = optional_map(&request, 2)?;
         let protocol = optional_integer(&request, 3)?;
         let auth_param = optional_bytes(&request, 4)?;
@@ -1005,11 +1012,18 @@ impl Authenticator {
             return self.enumerate_credentials_next();
         }
 
-        // Any operation other than the matching continuation interrupts prior
-        // enumeration state.
-        self.management = None;
         let auth_param = auth_param.ok_or(ErrorStatus::PuatRequired)?;
         let protocol = protocol.ok_or(ErrorStatus::MissingParameter)?;
+        // Delete/update (§6.8.5–6): mandatory parameters precede protocol
+        // support, which precedes inspecting the descriptor and user entities.
+        if matches!(sub_command, 6 | 7) {
+            let params = params.ok_or(ErrorStatus::MissingParameter)?;
+            map_value(params, 2).ok_or(ErrorStatus::MissingParameter)?;
+            if sub_command == 7 {
+                map_value(params, 3).ok_or(ErrorStatus::MissingParameter)?;
+            }
+            validate_pin_uv_protocol(Some(protocol))?;
+        }
         if self.tpm_path.is_some() {
             self.reload_credentials()?;
         }
@@ -1467,7 +1481,11 @@ impl Authenticator {
             .collect();
         store::save_ctap2_credentials_to_dir(&self.store_dir, &credentials).map_err(|error| {
             log::warn!("failed to save CTAP2 credential store: {error:?}");
-            ErrorStatus::OperationDenied
+            if store::is_storage_full(&error) {
+                ErrorStatus::KeyStoreFull
+            } else {
+                ErrorStatus::OperationDenied
+            }
         })?;
         log::info!(
             "saved {} TPM-backed CTAP2 credentials to SQLite store {}",
@@ -2072,14 +2090,12 @@ fn verify_pin_uv_auth_param(
 }
 
 fn decrypt_pin(protocol: u64, key: &[u8; 32], encrypted: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
-    let decrypted = decrypt_aes_protocol(protocol, key, encrypted)?;
-    let Some(first_zero) = decrypted.iter().position(|byte| *byte == 0) else {
-        return Ok(decrypted);
-    };
-    if decrypted[first_zero..].iter().any(|byte| *byte != 0) {
-        return Err(ErrorStatus::PinPolicyViolation);
+    let mut decrypted = decrypt_aes_protocol(protocol, key, encrypted)?;
+    // CTAP trims only trailing padding. Interior U+0000 is part of the PIN.
+    while decrypted.last() == Some(&0) {
+        decrypted.pop();
     }
-    Ok(decrypted[..first_zero].to_vec())
+    Ok(decrypted)
 }
 
 fn decrypt_pin_hash(
@@ -2096,7 +2112,7 @@ fn decrypt_pin_hash(
 
 fn validate_new_pin(pin: &[u8]) -> Result<(), ErrorStatus> {
     let pin_text = std::str::from_utf8(pin).map_err(|_| ErrorStatus::PinPolicyViolation)?;
-    if pin.len() > 63 || pin_text.chars().count() < 4 || pin.contains(&0) {
+    if pin.len() > 63 || pin_text.chars().count() < 4 {
         return Err(ErrorStatus::PinPolicyViolation);
     }
     Ok(())
@@ -2121,21 +2137,21 @@ fn validate_make_credential_entities(
     rp: &[(Value, Value)],
     user: &[(Value, Value)],
 ) -> Result<(), ErrorStatus> {
-    if map_text(rp, "id").is_none() || map_bytes(user, "id").is_none() {
-        return Err(ErrorStatus::InvalidCbor);
+    // §6.1: ignore the removed `icon` member in both entities.
+    if map_text(rp, "id").is_none() || map_value(rp, "name").is_some_and(|v| v.as_text().is_none())
+    {
+        return Err(ErrorStatus::CborUnexpectedType);
     }
-    for (map, key) in [
-        (rp, "name"),
-        (rp, "icon"),
-        (user, "name"),
-        (user, "displayName"),
-        (user, "icon"),
-    ] {
-        if let Some(value) = map_value(map, key)
-            && value.as_text().is_none()
-        {
-            return Err(ErrorStatus::InvalidCbor);
-        }
+    validate_user_entity(user)
+}
+
+fn validate_user_entity(user: &[(Value, Value)]) -> Result<(), ErrorStatus> {
+    if map_bytes(user, "id").is_none()
+        || ["name", "displayName"]
+            .iter()
+            .any(|&key| map_value(user, key).is_some_and(|v| v.as_text().is_none()))
+    {
+        return Err(ErrorStatus::CborUnexpectedType);
     }
     Ok(())
 }
@@ -2145,18 +2161,23 @@ fn validate_pub_key_cred_params(params: &[Value]) -> Result<(), ErrorStatus> {
     let mut seen = Vec::new();
     for value in params {
         let Value::Map(map) = value else {
-            return Err(ErrorStatus::InvalidCbor);
+            return Err(ErrorStatus::CborUnexpectedType);
         };
-        let credential_type = map_text(map, "type").ok_or(ErrorStatus::InvalidCbor)?;
+        let credential_type = map_value(map, "type")
+            .ok_or(ErrorStatus::InvalidCbor)?
+            .as_text()
+            .ok_or(ErrorStatus::CborUnexpectedType)?;
         let algorithm = map_value(map, "alg")
-            .and_then(Value::as_integer)
-            .and_then(|integer| i64::try_from(integer).ok())
-            .ok_or(ErrorStatus::InvalidCbor)?;
+            .ok_or(ErrorStatus::InvalidCbor)?
+            .as_integer()
+            .ok_or(ErrorStatus::CborUnexpectedType)?;
+        let algorithm = i128::from(algorithm);
         if seen.contains(&(credential_type, algorithm)) {
             return Err(ErrorStatus::InvalidCbor);
         }
         seen.push((credential_type, algorithm));
-        supported_algorithm |= credential_type == "public-key" && algorithm == COSE_ALG_ES256;
+        supported_algorithm |=
+            credential_type == "public-key" && algorithm == i128::from(COSE_ALG_ES256);
     }
     supported_algorithm
         .then_some(())
@@ -2211,24 +2232,7 @@ fn validate_credential_descriptor_list(
     }
 
     for entry in list {
-        let Value::Map(map) = entry else {
-            return Err(ErrorStatus::InvalidCbor);
-        };
-        if map_text(map, "type") != Some("public-key") {
-            return Err(ErrorStatus::InvalidCbor);
-        }
-        if map_bytes(map, "id").is_none() {
-            return Err(ErrorStatus::InvalidCbor);
-        }
-        if let Some(transports) = map_value(map, "transports") {
-            let transports = transports.as_array().ok_or(ErrorStatus::InvalidCbor)?;
-            if transports
-                .iter()
-                .any(|transport| transport.as_text().is_none())
-            {
-                return Err(ErrorStatus::InvalidCbor);
-            }
-        }
+        descriptor_id(entry)?;
     }
 
     Ok(())
@@ -2329,16 +2333,26 @@ fn validate_enumerate_credentials_params(
 fn management_credential_id(params: Option<&[(Value, Value)]>) -> Result<&[u8], ErrorStatus> {
     let params = params.ok_or(ErrorStatus::MissingParameter)?;
     let descriptor = map_value(params, 2).ok_or(ErrorStatus::MissingParameter)?;
-    let descriptor = descriptor.as_map().ok_or(ErrorStatus::InvalidCbor)?;
-    let credential_type = map_value(descriptor, "type").ok_or(ErrorStatus::MissingParameter)?;
-    if credential_type.as_text() != Some("public-key") {
+    descriptor_id(descriptor)
+}
+
+fn descriptor_id(descriptor: &Value) -> Result<&[u8], ErrorStatus> {
+    let map = descriptor.as_map().ok_or(ErrorStatus::CborUnexpectedType)?;
+    if map_text(map, "type").ok_or(ErrorStatus::CborUnexpectedType)? != "public-key" {
         return Err(ErrorStatus::InvalidCbor);
     }
-    map_value(descriptor, "id")
-        .ok_or(ErrorStatus::MissingParameter)?
-        .as_bytes()
-        .map(Vec::as_slice)
-        .ok_or(ErrorStatus::InvalidCbor)
+    if let Some(transports) = map_value(map, "transports") {
+        let transports = transports
+            .as_array()
+            .ok_or(ErrorStatus::CborUnexpectedType)?;
+        if transports
+            .iter()
+            .any(|transport| transport.as_text().is_none())
+        {
+            return Err(ErrorStatus::CborUnexpectedType);
+        }
+    }
+    map_bytes(map, "id").ok_or(ErrorStatus::CborUnexpectedType)
 }
 
 fn validate_management_user(
@@ -2346,16 +2360,8 @@ fn validate_management_user(
 ) -> Result<&[(Value, Value)], ErrorStatus> {
     let params = params.ok_or(ErrorStatus::MissingParameter)?;
     let user = map_value(params, 3).ok_or(ErrorStatus::MissingParameter)?;
-    let user = user.as_map().ok_or(ErrorStatus::InvalidCbor)?;
-    let id = map_value(user, "id").ok_or(ErrorStatus::MissingParameter)?;
-    if id.as_bytes().is_none() {
-        return Err(ErrorStatus::InvalidCbor);
-    }
-    for key in ["name", "displayName"] {
-        if map_value(user, key).is_some_and(|value| value.as_text().is_none()) {
-            return Err(ErrorStatus::InvalidCbor);
-        }
-    }
+    let user = user.as_map().ok_or(ErrorStatus::CborUnexpectedType)?;
+    validate_user_entity(user)?;
     Ok(user)
 }
 

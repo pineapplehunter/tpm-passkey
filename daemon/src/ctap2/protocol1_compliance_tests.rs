@@ -82,7 +82,8 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
 
     let secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(&mut auth, &secret);
-    let mut padded = b"1234".to_vec();
+    let original = b"1\x0034";
+    let mut padded = original.to_vec();
     padded.resize(64, 0);
     let enc_pin = encrypt_aes_protocol(1, &aes, &padded).unwrap();
     let set = auth.handle_cbor(&request(
@@ -96,10 +97,11 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
 
     let change_secret = EphemeralSecret::generate();
     let (aes, mac) = shared_keys(&mut auth, &change_secret);
-    let mut new_pin = b"5678".to_vec();
+    let replacement = b"\x005678";
+    let mut new_pin = replacement.to_vec();
     new_pin.resize(64, 0);
     let enc_new = encrypt_aes_protocol(1, &aes, &new_pin).unwrap();
-    let old_hash = Sha256::digest(b"1234");
+    let old_hash = Sha256::digest(original);
     let enc_hash = encrypt_aes_protocol(1, &aes, &old_hash[..16]).unwrap();
     let message = [enc_new.as_slice(), enc_hash.as_slice()].concat();
     let changed = auth.handle_cbor(&request(
@@ -113,7 +115,7 @@ fn protocol_one_set_change_token_and_cross_protocol_auth_regression() {
 
     let token_secret = EphemeralSecret::generate();
     let (aes, _) = shared_keys(&mut auth, &token_secret);
-    let new_hash = Sha256::digest(b"5678");
+    let new_hash = Sha256::digest(replacement);
     let encrypted_hash = encrypt_aes_protocol(1, &aes, &new_hash[..16]).unwrap();
     let token_response = auth.handle_cbor(&request(
         cbor!({
