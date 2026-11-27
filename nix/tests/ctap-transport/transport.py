@@ -23,7 +23,7 @@ try:
     assert info.max_msg_size >= 1024
     assert info.pin_uv_protocols == [2, 1]
     assert "usb" in info.transports
-    assert not info.extensions
+    assert "credProtect" in info.extensions
     for option in ("rk", "up", "credMgmt"):
         assert info.options.get(option) is True
     assert "uv" not in info.options

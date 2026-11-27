@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 mod authenticator_data;
 mod cbor_codec;
+mod hmac_secret;
 mod protocol;
 
 use authenticator_data::*;
@@ -114,8 +115,8 @@ struct ManagementState {
     last_used_at: Instant,
 }
 
-#[derive(Clone)]
 struct PendingAssertion {
+    hmac_secret: Option<hmac_secret::Prepared>,
     rp_id: String,
     client_data_hash: Vec<u8>,
     credential_indexes: Vec<usize>,
@@ -224,6 +225,11 @@ impl Authenticator {
     }
 
     pub fn handle_cbor(&mut self, payload: &[u8]) -> Vec<u8> {
+        // Only an immediately following, parameterless GetNextAssertion may use
+        // the retained salts/key. Invalid and unknown commands interrupt it too.
+        if payload != [u8::from(Ctap2Command::GetNextAssertion)] {
+            self.pending_assertion = None;
+        }
         if payload.len() > MAX_MSG_SIZE {
             return error_response(ErrorStatus::RequestTooLarge);
         }
@@ -237,9 +243,6 @@ impl Authenticator {
             return error_response(ErrorStatus::InvalidCommand);
         };
 
-        if command != Ctap2Command::GetNextAssertion {
-            self.pending_assertion = None;
-        }
         if !matches!(command, Ctap2Command::CredentialManagement) {
             self.management = None;
         }
@@ -316,6 +319,10 @@ impl Authenticator {
                 error_response(status)
             }
         }
+    }
+
+    pub(crate) fn discard_assertion(&mut self) {
+        self.pending_assertion = None;
     }
 
     pub fn cancel_pending(&mut self) {
@@ -404,9 +411,26 @@ impl Authenticator {
             .ok_or(ErrorStatus::MissingParameter)?;
         validate_pub_key_cred_params(params)?;
         let exclude_list = optional_array(&request, 5)?;
-        // No authenticator extensions are implemented. Unknown inputs, including
-        // the client-only credProps extension, must not produce signed outputs.
-        let _extensions = optional_map(&request, 6)?;
+        let extensions = optional_map(&request, 6)?;
+        let hmac_requested =
+            match extensions.and_then(|map| cbor_codec::map_value(map, "hmac-secret")) {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                Some(Value::Bool(false)) => return Err(ErrorStatus::InvalidParameter),
+                Some(_) => return Err(ErrorStatus::CborUnexpectedType),
+            };
+        let cred_protect = extensions.and_then(|map| cbor_codec::map_value(map, "credProtect"));
+        let cred_protect = match cred_protect {
+            None => None,
+            Some(Value::Integer(value)) => {
+                let level = i64::try_from(*value).map_err(|_| ErrorStatus::InvalidParameter)?;
+                if !(1..=3).contains(&level) {
+                    return Err(ErrorStatus::InvalidParameter);
+                }
+                Some(level as u8)
+            }
+            Some(_) => return Err(ErrorStatus::CborUnexpectedType),
+        };
         validate_attestation_formats(optional_array(&request, 11)?)?;
         if map_value(&request, 10).is_some() {
             return Err(ErrorStatus::InvalidParameter);
@@ -468,7 +492,7 @@ impl Authenticator {
         // §6.1.2 step 12 precedes the normal UP/token-consumption step.
         // Exclusion is reported even if the presence wait times out, without
         // consuming the token's permissions or cached user presence.
-        if excluded_credential_exists(&self.credentials, rp_id, exclude_list) {
+        if excluded_credential_exists(&self.credentials, rp_id, exclude_list, user_verified) {
             if !cached_user_presence {
                 let result = self.user_presence_approved(
                     &approval::context("register", rp_id),
@@ -543,6 +567,13 @@ impl Authenticator {
                 return Err(ErrorStatus::OperationDenied);
             }
         };
+        // §12.7: support later use even when not requested during enrollment.
+        let sealed = tpm
+            .seal_cred_random(&credential_id, &key, &policy, &authority)
+            .map_err(|_| {
+                log::warn!("could not associate TPM-sealed hmac-secret material");
+            })
+            .ok();
         log::info!("created TPM-backed CTAP2 credential key");
         let policy_ref = policy.policy_ref.as_deref().expect("authorized policyRef");
         let context =
@@ -576,13 +607,21 @@ impl Authenticator {
             },
         });
         let public_key = cose_credential_public_key(&key);
+        let mut outputs = Vec::new();
+        if let Some(level) = cred_protect {
+            outputs.push((Value::from("credProtect"), Value::from(level)));
+        }
+        if hmac_requested {
+            outputs.push((Value::from("hmac-secret"), Value::Bool(sealed.is_some())));
+        }
+        let extensions = (!outputs.is_empty()).then(|| canonicalize_value(map(outputs)));
 
         let auth_data = make_auth_data(
             rp_id,
             0x41 | if user_verified { 0x04 } else { 0 },
             0,
             Some((&credential_id, &public_key)),
-            None,
+            extensions.as_ref(),
         );
         // TPM commands cannot be preempted, but cancellation observed after
         // key creation must not replace/persist an existing passkey.
@@ -597,6 +636,7 @@ impl Authenticator {
             id: credential_id,
             rp_id: rp_id.to_owned(),
             discoverable,
+            cred_protect,
             user_handle: user_handle.to_vec(),
             user_name: user_name.map(str::to_owned),
             user_display_name: user_display_name.map(str::to_owned),
@@ -609,6 +649,7 @@ impl Authenticator {
                 authority_signature: policy.authority_signature,
                 policy_version: store::StoredPcrPolicy::current_version(),
             }),
+            sealed,
             migration_authority,
             sign_count: 0,
         });
@@ -664,7 +705,8 @@ impl Authenticator {
             Some(rp_id),
         )?;
         let allow_list = optional_array(&request, 3)?;
-        let _extensions = optional_map(&request, 4)?;
+        let hmac_input =
+            optional_map(&request, 4)?.and_then(|map| cbor_codec::map_value(map, "hmac-secret"));
         let options = optional_map(&request, 5)?;
         validate_get_assertion_options(options)?;
         if !pin_uv_auth_present
@@ -673,6 +715,9 @@ impl Authenticator {
             return Err(ErrorStatus::InvalidOption);
         }
         let user_presence = options.and_then(|options| map_bool(options, "up")) != Some(false);
+        if hmac_input.is_some() && !user_presence {
+            return Err(ErrorStatus::UnsupportedOption);
+        }
         validate_credential_descriptor_list(allow_list, true)?;
 
         // Reload credentials from disk when running as daemon (tpm_path is set)
@@ -680,7 +725,8 @@ impl Authenticator {
         if self.tpm_path.is_some() {
             self.reload_credentials()?;
         }
-        let credential_indexes = matching_credential_indexes(&self.credentials, rp_id, allow_list);
+        let credential_indexes =
+            matching_credential_indexes(&self.credentials, rp_id, allow_list, user_verified);
         let Some((&credential_index, remaining_indexes)) = credential_indexes.split_first() else {
             return Err(ErrorStatus::NoCredentials);
         };
@@ -694,6 +740,11 @@ impl Authenticator {
             self.consume_pin_uv_auth_token_after_user_presence();
         }
 
+        let prepared = hmac_input
+            .map(|input| hmac_secret::prepare(self, input, user_presence))
+            .transpose()?;
+        let extensions =
+            self.assertion_extensions(credential_index, prepared.as_ref(), user_verified)?;
         let (auth_data, user, credential_id, key, policy, authority, rp_log, sign_count) = {
             let credential = &self.credentials[credential_index];
             let sign_count = credential.sign_count.saturating_add(1);
@@ -702,7 +753,7 @@ impl Authenticator {
                 (if user_presence { 0x01 } else { 0 }) | (if user_verified { 0x04 } else { 0 }),
                 sign_count,
                 None,
-                None,
+                extensions.as_ref(),
             );
 
             // §§6.1.3/6.2 require the user handle for discoverable credentials,
@@ -757,6 +808,7 @@ impl Authenticator {
                 rp_id: rp_id.to_owned(),
                 client_data_hash: client_data_hash.to_vec(),
                 credential_indexes: remaining_indexes.to_vec(),
+                hmac_secret: prepared,
                 total_credentials: credential_indexes.len(),
                 created_at: Instant::now(),
                 token: self
@@ -787,12 +839,61 @@ impl Authenticator {
         ))
     }
 
+    fn assertion_extensions(
+        &mut self,
+        index: usize,
+        prepared: Option<&hmac_secret::Prepared>,
+        user_verified: bool,
+    ) -> Result<Option<Value>, ErrorStatus> {
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let credential = &self.credentials[index];
+        let Some(sealed) = credential.sealed.clone() else {
+            return Ok(None);
+        };
+        let policy = credential
+            .policy
+            .as_ref()
+            .filter(|p| store::StoredPcrPolicy::is_version_supported(p.policy_version))
+            .ok_or(ErrorStatus::OperationDenied)?;
+        let indices =
+            credential_pcr_indices(Some(policy)).map_err(|_| ErrorStatus::OperationDenied)?;
+        let binding = policy_binding(policy);
+        let authority = credential
+            .migration_authority
+            .as_ref()
+            .ok_or(ErrorStatus::OperationDenied)?
+            .authority();
+        let id = credential.id.clone();
+        let key = credential.key.clone();
+        let tpm = self.ensure_tpm().ok_or(ErrorStatus::OperationDenied)?;
+        if let Some(indices) = indices {
+            tpm.set_pcr_indices(&indices)
+                .map_err(|_| ErrorStatus::OperationDenied)?;
+        }
+        let randoms = tpm
+            .open_cred_random(&id, &key, &binding, &authority, &sealed)
+            .map_err(|_| ErrorStatus::OperationDenied)?;
+        let random = if user_verified {
+            &randoms[..32]
+        } else {
+            &randoms[32..]
+        };
+        let encrypted = prepared.output(random.try_into().expect("CredRandom is 32 bytes"))?;
+        Ok(Some(map(vec![(
+            Value::from("hmac-secret"),
+            byte_string(encrypted),
+        )])))
+    }
+
     fn get_next_assertion(&mut self, body: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
+        let pending = self.pending_assertion.take();
         if !body.is_empty() {
             return Err(ErrorStatus::InvalidCbor);
         }
 
-        let Some(pending) = self.pending_assertion.clone() else {
+        let Some(pending) = pending else {
             return Err(ErrorStatus::NotAllowed);
         };
 
@@ -823,6 +924,12 @@ impl Authenticator {
             self.pending_assertion = None;
             return Err(ErrorStatus::NotAllowed);
         }
+        let extensions = self.assertion_extensions(
+            credential_index,
+            pending.hmac_secret.as_ref(),
+            pending.user_verified,
+        )?;
+        let credential = &self.credentials[credential_index];
         let sign_count = credential.sign_count.saturating_add(1);
         let auth_data = make_auth_data(
             &credential.rp_id,
@@ -830,7 +937,7 @@ impl Authenticator {
                 | (if pending.user_verified { 0x04 } else { 0 }),
             sign_count,
             None,
-            None,
+            extensions.as_ref(),
         );
         let credential_id = credential.id.clone();
         let rp_log = credential.rp_id.clone();
@@ -862,6 +969,9 @@ impl Authenticator {
                 "failed to persist CTAP2 next assertion sign_count for rp_id={}: {error:?}",
                 rp_log
             );
+            // The response was not released: retry the same candidate without
+            // starting a new lifetime or advancing its position.
+            self.pending_assertion = Some(pending);
             return Err(ErrorStatus::OperationDenied);
         }
 
@@ -1869,6 +1979,7 @@ fn get_info_response(client_pin: bool) -> Vec<u8> {
     encode_response(
         cbor!({
             1 => ["FIDO_2_1", "FIDO_2_0"],
+            2 => ["credProtect", "hmac-secret"],
             3 => byte_string(AAGUID.to_vec()),
             4 => {
                 "plat" => false,
@@ -2253,6 +2364,7 @@ fn excluded_credential_exists(
     credentials: &[Credential],
     rp_id: &str,
     exclude_list: Option<&[Value]>,
+    user_verified: bool,
 ) -> bool {
     let Some(exclude_list) = exclude_list else {
         return false;
@@ -2260,6 +2372,7 @@ fn excluded_credential_exists(
 
     credentials.iter().any(|credential| {
         credential.rp_id == rp_id
+            && (user_verified || credential.cred_protect != Some(3))
             && credential_descriptor_list_contains(exclude_list, &credential.id)
     })
 }
@@ -2288,12 +2401,17 @@ fn matching_credential_indexes(
     credentials: &[Credential],
     rp_id: &str,
     allow_list: Option<&[Value]>,
+    user_verified: bool,
 ) -> Vec<usize> {
     let mut indexes: Vec<_> = credentials
         .iter()
         .enumerate()
         .filter_map(|(index, credential)| {
-            if credential.rp_id != rp_id {
+            if credential.rp_id != rp_id
+                || (!user_verified
+                    && (credential.cred_protect == Some(3)
+                        || (credential.cred_protect == Some(2) && allow_list.is_none())))
+            {
                 return None;
             }
             let matches = match allow_list {
@@ -2417,11 +2535,13 @@ fn encode_credential_management_response(credential: &Credential, total: Option<
             7 => { "type" => "public-key", "id" => byte_string(credential.id.clone()) },
             8 => public_key,
             9 => total as u64,
+            10 => credential.cred_protect.unwrap_or(1),
         }),
         None => cbor!({
             6 => user,
             7 => { "type" => "public-key", "id" => byte_string(credential.id.clone()) },
             8 => public_key,
+            10 => credential.cred_protect.unwrap_or(1),
         }),
     }
     .expect("credential-management credential response");
@@ -2494,13 +2614,7 @@ fn sign_credential(
             .wrap_err("selecting credential PCRs")?;
     }
     let digest = Sha256::digest(signed_data);
-    let policy_binding = policy.map(|policy| tpm::PcrPolicyBinding {
-        selection: policy.selection.clone(),
-        digest: policy.digest.clone(),
-        policy_ref: policy.policy_ref.clone(),
-        authority_name: policy.authority_name.clone(),
-        authority_signature: policy.authority_signature.clone(),
-    });
+    let policy_binding = policy.map(policy_binding);
     let authority_key = authority.map(store::StoredMigrationAuthority::authority);
     tpm.sign_digest_with_policy(
         key,
@@ -2508,6 +2622,16 @@ fn sign_credential(
         authority_key.as_ref(),
         &digest,
     )
+}
+
+fn policy_binding(policy: &store::StoredPcrPolicy) -> tpm::PcrPolicyBinding {
+    tpm::PcrPolicyBinding {
+        selection: policy.selection.clone(),
+        digest: policy.digest.clone(),
+        policy_ref: policy.policy_ref.clone(),
+        authority_name: policy.authority_name.clone(),
+        authority_signature: policy.authority_signature.clone(),
+    }
 }
 
 fn credential_pcr_indices(

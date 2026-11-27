@@ -85,11 +85,14 @@ pub struct StoredCtap2Credential {
     pub id: Vec<u8>,
     pub rp_id: String,
     pub discoverable: bool,
+    /// None preserves legacy level-1 semantics and the historical MAC encoding.
+    pub cred_protect: Option<u8>,
     pub user_handle: Vec<u8>,
     pub user_name: Option<String>,
     pub user_display_name: Option<String>,
     pub key: StoredTpmKey,
     pub policy: Option<StoredPcrPolicy>,
+    pub sealed: Option<tpm::SealedCredRandom>,
     pub migration_authority: Option<StoredMigrationAuthority>,
     pub sign_count: u32,
     pub integrity_mac: Option<Vec<u8>>,
@@ -555,13 +558,15 @@ async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Crede
     // preserve registration order even when timestamps tie or rows are rewritten.
     let rows = sqlx::query(
         "SELECT m.credential_id, m.rp_id, m.discoverable, m.user_handle, m.user_name, m.user_display_name, \
-                m.sign_count, m.integrity_mac, \
+                m.sign_count, m.integrity_mac, m.cred_protect, h.format_version AS sealed_version, h.signing_key_name, \
+                h.tpm_private AS sealed_private, h.tpm_public AS sealed_public, \
                  p.policy_selection, p.policy_digest, p.policy_ref, p.authority_name, p.authority_signature, p.policy_version, \
                 p.tpm_key AS primary_tpm_key, p.public_key AS primary_public_key, \
                 r.slot_label AS migration_label, \
                 r.tpm_key AS migration_tpm_key, r.public_key AS migration_public_key, \
                  t.encrypted_auth, t.last_used AS token_last_used, t.used_count AS token_used_count \
          FROM credential_metadata m \
+         LEFT JOIN credential_hmac_secret h ON h.credential_id = m.credential_id \
          LEFT JOIN credential_keyslots p \
            ON p.credential_id = m.credential_id AND p.slot_kind = 'primary' \
          LEFT JOIN credential_keyslots r \
@@ -625,6 +630,13 @@ async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Crede
                 id: row.try_get("credential_id")?,
                 rp_id: row.try_get("rp_id")?,
                 discoverable: row.try_get::<i64, _>("discoverable")? != 0,
+                cred_protect: row
+                    .try_get::<Option<i64>, _>("cred_protect")?
+                    .map(|value| match value {
+                        1..=3 => Ok(value as u8),
+                        _ => Err(ManagementError::Integrity),
+                    })
+                    .transpose()?,
                 user_handle: row.try_get("user_handle")?,
                 user_name: row.try_get("user_name")?,
                 user_display_name: row.try_get("user_display_name")?,
@@ -639,6 +651,16 @@ async fn load_ctap2_credentials_async(dir: &Path) -> Result<Vec<StoredCtap2Crede
                         policy_version,
                     }),
                     _ => None,
+                },
+                sealed: match row.try_get::<Option<i64>, _>("sealed_version")? {
+                    None => None,
+                    Some(1) => Some(tpm::SealedCredRandom {
+                        version: 1,
+                        signing_key_name: row.try_get("signing_key_name")?,
+                        private: row.try_get("sealed_private")?,
+                        public: row.try_get("sealed_public")?,
+                    }),
+                    _ => return Err(eyre!("unsupported sealed data format")),
                 },
                 migration_authority,
                 sign_count: u32::try_from(sign_count)
@@ -711,22 +733,23 @@ async fn save_ctap2_credentials_async(
                 next_local_id = next_local_id.saturating_add(1);
                 (None, None, id)
             });
-        sqlx::query!(
+        sqlx::query(
             "INSERT INTO credential_metadata \
-             (credential_id, rp_id, discoverable, user_handle, user_name, user_display_name, sign_count, integrity_mac, created_at, last_used_at, local_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9, CURRENT_TIMESTAMP), ?10, ?11)",
-            &credential.id,
-            &credential.rp_id,
-            i64::from(credential.discoverable),
-            &credential.user_handle,
-            credential.user_name.as_deref(),
-            credential.user_display_name.as_deref(),
-            i64::from(credential.sign_count),
-            key.as_deref(),
-            registered_at,
-            last_used_at,
-            local_id,
+             (credential_id, rp_id, discoverable, cred_protect, user_handle, user_name, user_display_name, sign_count, integrity_mac, created_at, last_used_at, local_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, CURRENT_TIMESTAMP), ?11, ?12)",
         )
+        .bind(&credential.id)
+        .bind(&credential.rp_id)
+        .bind(i64::from(credential.discoverable))
+        .bind(credential.cred_protect.map(i64::from))
+        .bind(&credential.user_handle)
+        .bind(credential.user_name.as_deref())
+        .bind(credential.user_display_name.as_deref())
+        .bind(i64::from(credential.sign_count))
+        .bind(key.as_deref())
+        .bind(registered_at)
+        .bind(last_used_at)
+        .bind(local_id)
         .execute(&mut *tx)
         .await
         .wrap_err_with(|| format!("saving credential metadata for rp_id={}", credential.rp_id))?;
@@ -750,6 +773,12 @@ async fn save_ctap2_credentials_async(
         .execute(&mut *tx)
         .await
         .wrap_err_with(|| format!("saving primary keyslot for rp_id={}", credential.rp_id))?;
+
+        if let Some(sealed) = &credential.sealed {
+            sqlx::query("INSERT INTO credential_hmac_secret (credential_id, tpm_private, tpm_public, signing_key_name, format_version) VALUES (?, ?, ?, ?, ?)")
+                .bind(&credential.id).bind(&sealed.private).bind(&sealed.public).bind(&sealed.signing_key_name).bind(i64::from(sealed.version))
+                .execute(&mut *tx).await.wrap_err("saving sealed credential material")?;
+        }
 
         if let Some(migration_authority) = &credential.migration_authority {
             let migration_tpm_key_blob = tpm_key_to_blob(&migration_authority.key);
@@ -1050,6 +1079,13 @@ fn compute_credential_mac(key: &[u8; 32], credential: &StoredCtap2Credential) ->
     mac.update(&(credential.rp_id.len() as u64).to_be_bytes());
     mac.update(credential.rp_id.as_bytes());
     mac.update(&[u8::from(credential.discoverable)]);
+    if let Some(level) = credential.cred_protect {
+        if !(1..=3).contains(&level) {
+            return Err(ManagementError::Integrity.into());
+        }
+        mac.update(b"tpm-passkey:credProtect:v1\0");
+        mac.update(&[level]);
+    }
     mac.update(&(credential.user_handle.len() as u64).to_be_bytes());
     mac.update(&credential.user_handle);
 
@@ -1060,6 +1096,17 @@ fn compute_credential_mac(key: &[u8; 32], credential: &StoredCtap2Credential) ->
     let display_name = credential.user_display_name.as_deref().unwrap_or("");
     mac.update(&(display_name.len() as u64).to_be_bytes());
     mac.update(display_name.as_bytes());
+
+    // Legacy records retain their MAC. Presence and the entire companion record
+    // are authenticated, so deleting/replacing a companion is not a downgrade.
+    if let Some(sealed) = &credential.sealed {
+        mac.update(b"tpm-passkey/hmac-secret");
+        mac.update(&sealed.version.to_be_bytes());
+        for blob in [&sealed.signing_key_name, &sealed.private, &sealed.public] {
+            mac.update(&(blob.len() as u64).to_be_bytes());
+            mac.update(blob);
+        }
+    }
 
     Ok(mac.finalize().into_bytes().to_vec())
 }
@@ -1193,6 +1240,70 @@ mod tests {
             !dir.join(HMAC_KEY_FILE).exists(),
             "reads must not generate replacement keys"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_policy_round_trips_and_tampering_is_rejected() {
+        let dir = test_store_dir("cred-protect");
+        let mut row = test_credential(vec![1], "example.test", 0);
+        // Pre-extension MAC encoding, independently calculated from its length-prefixed fields.
+        assert_eq!(
+            hex::encode(compute_credential_mac(&[0; 32], &row).unwrap()),
+            "01f887a035d41969b8dd94b51d941e95844a5f01f70faabb50c548e3ca13cf61"
+        );
+        for (original, changed) in [
+            (None, Some(3)),
+            (Some(3), None),
+            (Some(3), Some(2)),
+            (Some(2), Some(1)),
+        ] {
+            row.cred_protect = original;
+            save_ctap2_credentials_to_dir(&dir, std::slice::from_ref(&row)).unwrap();
+            assert_eq!(
+                load_ctap2_credentials_from_dir(&dir).unwrap()[0].cred_protect,
+                original
+            );
+            block_on_store(async {
+                let pool = open_database(&dir).await?;
+                sqlx::query("UPDATE credential_metadata SET cred_protect = ?")
+                    .bind(changed)
+                    .execute(&pool)
+                    .await?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(load_ctap2_credentials_from_dir(&dir).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_row_survives_rewrite_and_is_authenticated() {
+        let dir = test_store_dir("sealed-row");
+        let mut row = test_credential(vec![1], "example.test", 0);
+        row.cred_protect = Some(3);
+        row.sealed = Some(tpm::SealedCredRandom {
+            version: 1,
+            signing_key_name: vec![2; 34],
+            private: vec![3],
+            public: vec![4],
+        });
+        save_ctap2_credentials_to_dir(&dir, &[row.clone()]).unwrap();
+        let loaded = load_ctap2_credentials_from_dir(&dir).unwrap();
+        save_ctap2_credentials_to_dir(&dir, &loaded).unwrap();
+        let rewritten = load_ctap2_credentials_from_dir(&dir).unwrap();
+        assert_eq!(rewritten[0].cred_protect, Some(3));
+        assert_eq!(rewritten[0].sealed, row.sealed);
+        block_on_store(async {
+            let pool = open_database(&dir).await?;
+            sqlx::query("DELETE FROM credential_hmac_secret")
+                .execute(&pool)
+                .await?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(load_ctap2_credentials_from_dir(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1375,6 +1486,7 @@ mod tests {
             id: vec![1, 2, 3, 4],
             rp_id: "example.com".to_owned(),
             discoverable: true,
+            cred_protect: None,
             user_handle: vec![5, 6, 7, 8],
             user_name: Some("user".to_owned()),
             user_display_name: Some("Test User".to_owned()),
@@ -1392,6 +1504,7 @@ mod tests {
                 authority_signature: None,
                 policy_version: 1,
             }),
+            sealed: None,
             migration_authority: Some(StoredMigrationAuthority {
                 label: Some("backup".to_owned()),
                 last_used: None,
@@ -1441,6 +1554,7 @@ mod tests {
             id: vec![1],
             rp_id: "first.example".to_owned(),
             discoverable: true,
+            cred_protect: None,
             user_handle: vec![1],
             user_name: None,
             user_display_name: None,
@@ -1451,6 +1565,7 @@ mod tests {
                 public_key_y: point_3().1,
             },
             policy: None,
+            sealed: None,
             migration_authority: None,
             sign_count: 1,
             integrity_mac: None,
@@ -1459,6 +1574,7 @@ mod tests {
             id: vec![2],
             rp_id: "second.example".to_owned(),
             discoverable: true,
+            cred_protect: None,
             user_handle: vec![2],
             user_name: None,
             user_display_name: None,
@@ -1469,6 +1585,7 @@ mod tests {
                 public_key_y: point_4().1,
             },
             policy: None,
+            sealed: None,
             migration_authority: None,
             sign_count: 2,
             integrity_mac: None,
@@ -1815,6 +1932,7 @@ mod tests {
             id,
             rp_id: rp_id.to_owned(),
             discoverable: true,
+            cred_protect: None,
             user_handle: vec![1, 2, 3, 4],
             user_name: None,
             user_display_name: None,
@@ -1825,6 +1943,7 @@ mod tests {
                 public_key_y: point_4().1,
             },
             policy: None,
+            sealed: None,
             migration_authority: None,
             sign_count,
             integrity_mac: None,

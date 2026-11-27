@@ -48,6 +48,9 @@ rustPlatform.buildRustPackage {
   ++ lib.optionals (component == "daemon") [
     "--"
     "--include-ignored"
+    # Requires a fresh external simulator started by daemon/tests/swtpm-cred-random.sh.
+    "--skip"
+    "tpm::sealed::swtpm_sealed_cred_random"
   ];
   nativeCheckInputs = lib.optionals (component == "daemon") [ dbus ];
   env.SQLX_OFFLINE = "true";

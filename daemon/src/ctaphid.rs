@@ -150,6 +150,7 @@ impl PacketHandler {
         thread::spawn(move || {
             let mut authenticator =
                 ctap2::Authenticator::new_with_approval(store_dir, tpm_path, approval);
+            let mut assertion_channel = None;
             while let Ok(command) = command_rx.recv() {
                 match command {
                     WorkerCommand::Cbor {
@@ -159,6 +160,9 @@ impl PacketHandler {
                         cancelled,
                         status,
                     } => {
+                        if assertion_channel.replace(cid) != Some(cid) {
+                            authenticator.discard_assertion();
+                        }
                         let payload =
                             authenticator.handle_cbor_controlled(&payload, cancelled, status);
                         if result_tx.send(WorkerResult { id, cid, payload }).is_err() {
@@ -167,6 +171,8 @@ impl PacketHandler {
                     }
                     WorkerCommand::CancelState => authenticator.cancel_pending(),
                     WorkerCommand::Tpm { command, response } => {
+                        // Management can change a credential's authorization policy.
+                        authenticator.discard_assertion();
                         let result = authenticator.handle_tpm_command(command).map_err(|error| {
                             crate::management::ManagementError::from_report(&error)
                         });

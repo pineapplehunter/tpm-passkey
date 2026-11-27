@@ -46,7 +46,10 @@ fn get_info_uses_project_aaguid_and_algorithm_metadata() {
         map_value(&map, 6),
         Some(&cbor!([2, 1]).expect("protocol list"))
     );
-    assert!(map_value(&map, 2).is_none(), "no authenticator extensions");
+    let extensions = map_value(&map, 2).unwrap().as_array().unwrap();
+    for name in ["credProtect", "hmac-secret"] {
+        assert!(extensions.contains(&Value::from(name)));
+    }
 }
 
 #[test]
@@ -360,6 +363,26 @@ fn registration_and_assertion_reload_failures_preserve_last_trusted_state() {
 }
 
 #[test]
+fn malformed_cred_protect_never_creates_an_unprotected_credential() {
+    let mut auth = Authenticator::default();
+    for (input, expected) in [
+        (Value::from(0), ErrorStatus::InvalidParameter),
+        (Value::from(4), ErrorStatus::InvalidParameter),
+        (Value::from(true), ErrorStatus::CborUnexpectedType),
+    ] {
+        let body = ctap_request(
+            Ctap2Command::MakeCredential,
+            cbor!({
+                1 => bytes([0; 32]), 2 => {"id" => "example.test"}, 3 => {"id" => bytes([1])},
+                4 => [{"type" => "public-key", "alg" => -7}], 6 => {"credProtect" => input}
+            })
+            .unwrap(),
+        );
+        assert_eq!(auth.handle_cbor(&body), vec![u8::from(expected)]);
+    }
+}
+
+#[test]
 fn client_only_and_unknown_extension_inputs_are_ignored() {
     let dir = test_store_dir("client-only-extensions");
     let count = Arc::new(AtomicUsize::new(0));
@@ -498,10 +521,11 @@ fn make_auth_data_sets_extension_flag_when_extensions_are_present() {
             &[1, 2, 3, 4],
             &cose_public_key_coordinates(vec![5; 32], vec![6; 32]),
         )),
-        Some(&cbor!({"test-extension" => true}).unwrap()),
+        Some(&cbor!({"credProtect" => 3}).unwrap()),
     );
 
     assert_ne!(auth_data[32] & 0x80, 0);
+    assert!(auth_data.ends_with(b"\xa1\x6bcredProtect\x03"));
 }
 
 #[test]
@@ -1271,13 +1295,49 @@ fn exclude_list_matches_only_credentials_for_the_requested_rp() {
     assert!(excluded_credential_exists(
         &authenticator.credentials,
         "example.com",
-        Some(&exclude_list)
+        Some(&exclude_list),
+        false
     ));
     assert!(!excluded_credential_exists(
         &authenticator.credentials,
         "other.example",
-        Some(&exclude_list)
+        Some(&exclude_list),
+        false
     ));
+}
+
+#[test]
+fn cred_protect_filters_assertion_and_exclusion_by_verified_uv() {
+    let mut auth = authenticator_with_credential("example.com", vec![1]);
+    let list = [credential_descriptor(vec![1])];
+    for level in [None, Some(1), Some(2), Some(3)] {
+        auth.credentials[0].cred_protect = level;
+        for uv in [false, true] {
+            for supplied in [false, true] {
+                let allow = supplied.then_some(list.as_slice());
+                let expected = uv
+                    || match level {
+                        Some(3) => false,
+                        Some(2) => supplied,
+                        _ => true,
+                    };
+                assert_eq!(
+                    !matching_credential_indexes(&auth.credentials, "example.com", allow, uv)
+                        .is_empty(),
+                    expected
+                );
+            }
+            assert_eq!(
+                excluded_credential_exists(&auth.credentials, "example.com", Some(&list), uv),
+                uv || level != Some(3)
+            );
+        }
+        for count in [None, Some(1)] {
+            let response = encode_credential_management_response(&auth.credentials[0], count);
+            let map = decode_map(&response[1..]).unwrap();
+            assert_eq!(map_integer(&map, 10), Some(level.unwrap_or(1).into()));
+        }
+    }
 }
 
 #[test]
@@ -1494,8 +1554,13 @@ fn multiple_matching_credentials_include_number_of_credentials_and_support_next_
         vec![
             test_credential(vec![1], "example.com", 1),
             test_credential(vec![2], "example.com", 2),
+            test_credential(vec![3], "example.com", 3),
+            test_credential(vec![4], "example.com", 4),
         ],
     );
+    // These newer IDs must not be returned, counted, or cached for getNextAssertion.
+    authenticator.credentials[2].cred_protect = Some(2);
+    authenticator.credentials[3].cred_protect = Some(3);
 
     let response = authenticator.handle_cbor(&ctap_request(
         Ctap2Command::GetAssertion,
@@ -1949,7 +2014,7 @@ impl approval::UserApproval for AlwaysApprove {
     }
 }
 
-fn authenticator_with_credential(rp_id: &str, credential_id: Vec<u8>) -> Authenticator {
+pub(super) fn authenticator_with_credential(rp_id: &str, credential_id: Vec<u8>) -> Authenticator {
     authenticator_with_credentials(rp_id, vec![test_credential(credential_id, rp_id, 0)])
 }
 
@@ -1964,6 +2029,7 @@ fn authenticator_with_credentials(
             id: credential.id.clone(),
             rp_id: rp_id.to_owned(),
             discoverable: true,
+            cred_protect: None,
             user_handle: credential.user_handle.clone(),
             user_name: credential.user_name.clone(),
             user_display_name: credential.user_display_name.clone(),
@@ -1974,6 +2040,7 @@ fn authenticator_with_credentials(
                 public_key_y: credential.key.public_key_y.clone(),
             },
             policy: None,
+            sealed: None,
             migration_authority: None,
             sign_count: credential.sign_count,
             integrity_mac: None,
@@ -1992,11 +2059,13 @@ fn authenticator_with_credentials(
                 id: credential.id,
                 rp_id: rp_id.to_owned(),
                 discoverable: true,
+                cred_protect: None,
                 user_handle: credential.user_handle,
                 user_name: credential.user_name,
                 user_display_name: credential.user_display_name,
                 key: credential.key,
                 policy: None,
+                sealed: None,
                 migration_authority: None,
                 sign_count: credential.sign_count,
             })

@@ -35,6 +35,8 @@ use tss_esapi::{
     utils::{self, PublicKey},
 };
 use zeroize::Zeroizing;
+mod sealed;
+pub use sealed::SealedCredRandom;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcrPolicyBinding {
     pub selection: String,
@@ -626,103 +628,13 @@ impl Tpm {
             digest: Default::default(),
         };
 
-        let signature = if let (
-            Some(_policy),
-            Some(authority),
-            Some(policy_ref),
-            Some(authority_name),
-            Some(authority_signature),
-        ) = (
-            policy,
-            authority,
-            policy.and_then(|policy| policy.policy_ref.as_ref()),
-            policy.and_then(|policy| policy.authority_name.as_ref()),
-            policy.and_then(|policy| policy.authority_signature.as_ref()),
-        ) {
-            let no_pcr = policy.is_some_and(|binding| binding.selection == "none");
-            let selection_list = self.pcr_selection_list.clone();
-            let current_digest = if no_pcr {
-                None
-            } else {
-                Some(self.current_pcr_digest(&selection_list)?)
-            };
-            let policy_session = self
-                .context
-                .start_auth_session(
-                    None,
-                    None,
-                    None,
-                    SessionType::Policy,
-                    tss_esapi::structures::SymmetricDefinition::AES_256_CFB,
-                    HashingAlgorithm::Sha256,
-                )?
-                .ok_or_else(|| color_eyre::eyre::eyre!("TPM returned no policy session"))?;
-            let policy_session = PolicySession::try_from(policy_session)?;
-            let _policy_session_guard = PolicySessionGuard {
-                context: &mut self.context as *mut Context,
-                session: policy_session,
-            };
-            if let Some(current_digest) = current_digest {
-                self.context.policy_pcr(
-                    policy_session,
-                    Digest::try_from(current_digest)?,
-                    selection_list,
-                )?;
-            }
-            let approved_policy = self.context.policy_get_digest(policy_session)?;
-            let authority_handle = self.context.execute_with_nullauth_session(|context| {
-                context.load(
-                    parent,
-                    Private::try_from(authority.private.clone())?,
-                    Public::unmarshall(&authority.public)?,
-                )
-            })?;
-            let _authority_guard = ObjectHandleGuard {
-                context: &mut self.context as *mut Context,
-                handle: authority_handle.into(),
-            };
-            let (_, actual_name, _) = self.context.read_public(authority_handle)?;
-            if actual_name.value() != authority_name.as_slice() {
-                color_eyre::eyre::bail!("migration authority name does not match the credential");
-            }
-            log::debug!(
-                "policy_authorize: approved_policy={} hex={}, policy_ref={} bytes, key_name={} bytes, key_name_hex={}",
-                approved_policy.len(),
-                hex::encode(approved_policy.value()),
-                policy_ref.len(),
-                actual_name.value().len(),
-                hex::encode(actual_name.value()),
-            );
-            // Per TPM spec, PolicyAuthorize computes
-            //   aHash = hash(nameAlg of keySign, approvedPolicy || policyRef)
-            // and validates the ticket against aHash, not against approvedPolicy
-            // directly.  We must therefore verify the stored signature over
-            // SHA-256(approvedPolicy || policyRef), not over approvedPolicy alone.
-            let to_sign = Self::policy_with_ref_hash(approved_policy.value(), policy_ref);
-            let ticket = self
-                .context
-                .execute_without_session(|context| {
-                    context.verify_signature(
-                        authority_handle,
-                        Digest::try_from(to_sign)?,
-                        Signature::unmarshall(authority_signature)?,
-                    )
-                })
-                .wrap_err("verifying PolicyAuthorize authority signature")?;
-            log::debug!(
-                "verify_signature ticket: tag={:?} hierarchy={:?} digest={} hex={}",
-                ticket.tag(),
-                ticket.hierarchy(),
-                ticket.digest().len(),
-                hex::encode(ticket.digest()),
-            );
-            self.context.policy_authorize(
-                policy_session,
-                approved_policy,
-                Nonce::try_from(policy_ref.clone())?,
-                &actual_name,
-                ticket,
-            )?;
+        let signature = if let (Some(policy), Some(authority)) = (policy, authority)
+            && policy.policy_ref.is_some()
+            && policy.authority_name.is_some()
+            && policy.authority_signature.is_some()
+        {
+            let guard = self.authorized_session(parent, policy, authority)?;
+            let policy_session = guard.session;
             self.context
                 .policy_command_code(policy_session, CommandCode::Sign)?;
 
@@ -800,6 +712,113 @@ impl Tpm {
             signature.signature_r().value(),
             signature.signature_s().value(),
         ))
+    }
+
+    // Return the shared PolicyAuthorize prefix. Each object restricts the final
+    // command separately (Sign for the credential, Unseal for its companion).
+    fn authorized_session(
+        &mut self,
+        parent: tss_esapi::handles::KeyHandle,
+        policy: &PcrPolicyBinding,
+        authority: &TpmCredential,
+    ) -> Result<PolicySessionGuard> {
+        let policy_ref = policy
+            .policy_ref
+            .as_ref()
+            .ok_or_else(|| eyre!("missing policyRef"))?;
+        let authority_name = policy
+            .authority_name
+            .as_ref()
+            .ok_or_else(|| eyre!("missing authority name"))?;
+        let authority_signature = policy
+            .authority_signature
+            .as_ref()
+            .ok_or_else(|| eyre!("missing authority signature"))?;
+        let no_pcr = policy.selection == "none";
+        let selection_list = self.pcr_selection_list.clone();
+        let current_digest = if no_pcr {
+            None
+        } else {
+            Some(self.current_pcr_digest(&selection_list)?)
+        };
+        let policy_session = self
+            .context
+            .start_auth_session(
+                Some(parent),
+                None,
+                None,
+                SessionType::Policy,
+                tss_esapi::structures::SymmetricDefinition::AES_256_CFB,
+                HashingAlgorithm::Sha256,
+            )?
+            .ok_or_else(|| color_eyre::eyre::eyre!("TPM returned no policy session"))?;
+        let policy_session = PolicySession::try_from(policy_session)?;
+        let guard = PolicySessionGuard {
+            context: &mut self.context as *mut Context,
+            session: policy_session,
+        };
+        if let Some(current_digest) = current_digest {
+            self.context.policy_pcr(
+                policy_session,
+                Digest::try_from(current_digest)?,
+                selection_list,
+            )?;
+        }
+        let approved_policy = self.context.policy_get_digest(policy_session)?;
+        let authority_handle = self.context.execute_with_nullauth_session(|context| {
+            context.load(
+                parent,
+                Private::try_from(authority.private.clone())?,
+                Public::unmarshall(&authority.public)?,
+            )
+        })?;
+        let _authority_guard = ObjectHandleGuard {
+            context: &mut self.context as *mut Context,
+            handle: authority_handle.into(),
+        };
+        let (_, actual_name, _) = self.context.read_public(authority_handle)?;
+        if actual_name.value() != authority_name.as_slice() {
+            color_eyre::eyre::bail!("migration authority name does not match the credential");
+        }
+        log::debug!(
+            "policy_authorize: approved_policy={} hex={}, policy_ref={} bytes, key_name={} bytes, key_name_hex={}",
+            approved_policy.len(),
+            hex::encode(approved_policy.value()),
+            policy_ref.len(),
+            actual_name.value().len(),
+            hex::encode(actual_name.value()),
+        );
+        // Per TPM spec, PolicyAuthorize computes
+        //   aHash = hash(nameAlg of keySign, approvedPolicy || policyRef)
+        // and validates the ticket against aHash, not against approvedPolicy
+        // directly.  We must therefore verify the stored signature over
+        // SHA-256(approvedPolicy || policyRef), not over approvedPolicy alone.
+        let to_sign = Self::policy_with_ref_hash(approved_policy.value(), policy_ref);
+        let ticket = self
+            .context
+            .execute_without_session(|context| {
+                context.verify_signature(
+                    authority_handle,
+                    Digest::try_from(to_sign)?,
+                    Signature::unmarshall(authority_signature)?,
+                )
+            })
+            .wrap_err("verifying PolicyAuthorize authority signature")?;
+        log::debug!(
+            "verify_signature ticket: tag={:?} hierarchy={:?} digest={} hex={}",
+            ticket.tag(),
+            ticket.hierarchy(),
+            ticket.digest().len(),
+            hex::encode(ticket.digest()),
+        );
+        self.context.policy_authorize(
+            policy_session,
+            approved_policy,
+            Nonce::try_from(policy_ref.clone())?,
+            &actual_name,
+            ticket,
+        )?;
+        Ok(guard)
     }
 
     pub fn current_pcr_digest(&mut self, selection_list: &PcrSelectionList) -> Result<Vec<u8>> {

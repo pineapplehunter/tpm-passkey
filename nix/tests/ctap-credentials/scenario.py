@@ -1,11 +1,14 @@
 import hashlib
+from pathlib import Path
+
+from fido2 import cbor
 import sys
 import traceback
 
 from fido2.cose import ES256
 from fido2.ctap import CtapError
 from fido2.ctap2 import ClientPin, Ctap2
-from fido2.ctap2.pin import PinProtocolV1
+from fido2.ctap2.pin import PinProtocolV1, PinProtocolV2
 from fido2.hid import CtapHidDevice
 from fido2.webauthn import AuthenticatorData
 
@@ -24,7 +27,50 @@ def challenge(label):
     return hashlib.sha256(label.encode()).digest()
 
 
-def register(ctap, rp_id, user_id, client_pin=None, uv_token=None):
+def hmac_assertions(ctap, rp_id, keys, protocol, two_salts=False, verified=False):
+    # Independent platform implementation: verify signed authenticatorData
+    # before decrypting. Return hashes only, not plaintext extension outputs.
+    data = challenge("hmac assertion")
+    pin = ClientPin(ctap, protocol)
+    kwargs = {}
+    if verified:
+        token = pin.get_pin_token("1234", permissions=ClientPin.PERMISSION.GET_ASSERTION, permissions_rpid=rp_id)
+        kwargs.update(pin_uv_param=protocol.authenticate(token, data), pin_uv_protocol=protocol.VERSION)
+    agreement, shared = pin._get_shared_secret()
+    salt = challenge("salt one")
+    enc = protocol.encrypt(shared, salt + (challenge("salt two") if two_salts else b""))
+    request = {1: agreement, 2: enc, 3: protocol.authenticate(shared, enc)}
+    if protocol.VERSION != 1:
+        request[4] = protocol.VERSION
+    extensions = {"hmac-secret": request}
+    expect_ctap_error(CtapError.ERR.UNSUPPORTED_OPTION, lambda: ctap.get_assertion(rp_id, data, extensions=extensions, options={"up": False}))
+    if two_salts and not verified:
+        bad = dict(request)
+        bad[3] = bytes([bad[3][0] ^ 1]) + bad[3][1:]
+        expect_ctap_error(CtapError.ERR.PIN_AUTH_INVALID, lambda: ctap.get_assertion(rp_id, data, extensions={"hmac-secret": bad}))
+        first = ctap.get_assertion(rp_id, data, extensions=extensions)
+        assert first.number_of_credentials == 2
+        ctap.get_info()  # Interrupt enumeration; old salts must not survive.
+        expect_ctap_error(CtapError.ERR.NOT_ALLOWED, ctap.get_next_assertion)
+    results = ctap.get_assertions(rp_id, data, extensions=extensions, **kwargs)
+    assert len(results) == len(keys) == 2
+    digests = {}
+    for result in results:
+        ident = result.credential["id"]
+        result.verify(data, keys[ident])
+        assert bool(result.auth_data.flags & AuthenticatorData.FLAG.UV) == verified
+        assert result.auth_data.flags & AuthenticatorData.FLAG.UP
+        assert result.auth_data.flags & AuthenticatorData.FLAG.ED
+        plain = protocol.decrypt(shared, result.auth_data.extensions["hmac-secret"])
+        assert len(plain) == (64 if two_salts else 32)
+        if two_salts:
+            assert plain[:32] != plain[32:]
+        digests[ident] = hashlib.sha256(plain[:32]).digest()
+    assert len(set(digests.values())) == 2
+    return digests
+
+
+def register(ctap, rp_id, user_id, client_pin=None, uv_token=None, level=None, exclude=None):
     client_data_hash = challenge(f"register-{user_id}")
     pin_uv_param = None
     pin_uv_protocol = None
@@ -41,7 +87,8 @@ def register(ctap, rp_id, user_id, client_pin=None, uv_token=None):
             "displayName": f"Test user {user_id}",
         },
         [{"type": "public-key", "alg": -7}],
-        extensions={"credProps": True},
+        extensions={"credProps": True} if level is None else {"credProtect": level, "hmac-secret": True},
+        exclude_list=exclude,
         options={"rk": True, "up": True, "uv": False},
         pin_uv_param=pin_uv_param,
         pin_uv_protocol=pin_uv_protocol,
@@ -53,11 +100,42 @@ def main():
     device = next(CtapHidDevice.list_devices())
 
     ctap = Ctap2(device)
+    protected_rp = "private.example.test"
+    saved = Path("/tmp/ctap-credentials-protected.cbor")
+    assert "hmac-secret" in ctap.info.extensions
+    assert "FIDO_2_2" not in ctap.info.versions
+    secret_state = Path("/tmp/ctap-hmac-results.cbor")
     if "--reload-order" in sys.argv:
+        old_id, key_id, public = cbor.decode(saved.read_bytes())
+        pin = ClientPin(ctap)
+        data = challenge("protected-restarted")
+
+        def verified(credential_id):
+            token = pin.get_pin_token(
+                "1234", permissions=ClientPin.PERMISSION.GET_ASSERTION,
+                permissions_rpid=protected_rp,
+            )
+            return ctap.get_assertion(
+                protected_rp, data, allow_list=[{"type": "public-key", "id": credential_id}],
+                pin_uv_param=pin.protocol.authenticate(token, data), pin_uv_protocol=pin.protocol.VERSION,
+            )
+
+        descriptor = {"type": "public-key", "id": key_id}
+        expect_ctap_error(CtapError.ERR.NO_CREDENTIALS, lambda: verified(old_id))
+        expect_ctap_error(CtapError.ERR.NO_CREDENTIALS, lambda: ctap.get_assertion(protected_rp, data, allow_list=[descriptor]))
+        mc_token = pin.get_pin_token("1234", permissions=ClientPin.PERMISSION.MAKE_CREDENTIAL, permissions_rpid=protected_rp)
+        expect_ctap_error(CtapError.ERR.CREDENTIAL_EXCLUDED, lambda: register(ctap, protected_rp, "private", pin, mc_token, exclude=[descriptor]))
+        result = verified(key_id)
+        assert result.auth_data.flags & AuthenticatorData.FLAG.UV
+        result.verify(data, ES256(public))
         assertions = ctap.get_assertions(rp_id, challenge("reloaded-order"))
         assert [assertion.user["id"] for assertion in assertions] == [
             b"resident-user-2", b"resident-user-1",
         ]
+        pubs, expected, expected_uv = cbor.decode(secret_state.read_bytes())
+        keys = {key_id: ES256(pub) for key_id, pub in pubs.items()}
+        assert hmac_assertions(ctap, rp_id, keys, PinProtocolV2()) == expected
+        assert hmac_assertions(ctap, rp_id, keys, PinProtocolV2(), verified=True) == expected_uv
         device.close()
         return
     assert ctap.info.options.get("clientPin") is False
@@ -76,6 +154,14 @@ def main():
     # With no protection configured, rk=true is permitted but never claims UV.
     first = register(ctap, rp_id, "resident-user-1")
     assert not first.auth_data.flags & AuthenticatorData.FLAG.UV
+    # Enroll while PIN is unset. Without UV, level 3 is invisible even to
+    # excludeList. Same-account rk registration must replace, not duplicate.
+    old = register(ctap, protected_rp, "private", level=3).auth_data.credential_data
+    new = register(ctap, protected_rp, "private", level=3, exclude=[{"type": "public-key", "id": old.credential_id}]).auth_data
+    assert new.flags & AuthenticatorData.FLAG.ED
+    assert new.extensions == {"credProtect": 3, "hmac-secret": True}
+    assert new.credential_data.credential_id != old.credential_id
+    saved.write_bytes(cbor.encode([old.credential_id, new.credential_data.credential_id, dict(new.credential_data.public_key)]))
     ClientPin(ctap).set_pin("1234")
     ctap = Ctap2(device)  # Refresh capabilities after PIN setup.
     assert "uv" not in ctap.info.options
@@ -157,6 +243,14 @@ def main():
         assert not assertion.auth_data.flags & AuthenticatorData.FLAG.UV
         assert set(assertion.user) == {"id"}
         assertion.verify(assertion_challenge, keys[assertion.credential["id"]])
+
+    # Neither resident enrollment requested hmac-secret. The authenticator
+    # still associated the randoms (§12.7), but sent no unsolicited output.
+    non_uv = hmac_assertions(ctap, rp_id, keys, PinProtocolV1())
+    assert hmac_assertions(ctap, rp_id, keys, PinProtocolV2(), two_salts=True) == non_uv
+    with_uv = hmac_assertions(ctap, rp_id, keys, PinProtocolV2(), verified=True)
+    assert all(non_uv[k] != with_uv[k] for k in keys)
+    secret_state.write_bytes(cbor.encode([{k: dict(v) for k, v in keys.items()}, non_uv, with_uv]))
 
     # Protocol 2 permissioned PIN tokens authenticate real TPM assertions.
     verified_challenge = challenge("pin-verified-assertion")

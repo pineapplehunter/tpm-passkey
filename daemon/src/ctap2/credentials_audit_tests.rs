@@ -19,6 +19,7 @@ fn credential() -> Credential {
         id: vec![1],
         rp_id: "example.test".into(),
         discoverable: true,
+        cred_protect: None,
         user_handle: vec![1],
         user_name: None,
         user_display_name: None,
@@ -30,6 +31,7 @@ fn credential() -> Credential {
             auth_value: None,
         },
         policy: None,
+        sealed: None,
         migration_authority: None,
         sign_count: 0,
     }

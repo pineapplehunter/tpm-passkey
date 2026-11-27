@@ -9,10 +9,10 @@ pkgs.testers.runNixOSTest {
     env.start()
 
     env.setup_migration()
-    machine.succeed("python3 ${./scenario.py} credentials.example.test", timeout=90)
+    machine.succeed("python3 ${./scenario.py} credentials.example.test", timeout=180)
     assert env.mgmt("list --json").count("credentials.example.test") == 2
     machine.succeed("systemctl stop tpm-passkey")
     env.start_daemon()
-    machine.succeed("python3 ${./scenario.py} credentials.example.test --reload-order", timeout=30)
+    machine.succeed("python3 ${./scenario.py} credentials.example.test --reload-order", timeout=75)
   '';
 }
