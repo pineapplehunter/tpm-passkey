@@ -119,10 +119,12 @@ struct ClientPinState {
     retries: u32,
 }
 
-#[derive(Debug, Clone)]
 struct PinUvAuthToken {
     protocol: u64,
-    value: Vec<u8>,
+    value: Zeroizing<Vec<u8>>,
+    // Cursors share only this allocation. Its address cannot be reused while
+    // any cursor still refers to it, even across cancellation and reissue.
+    issuance: Arc<()>,
     permissions: Ctap2PermissionFlags,
     rp_id: Option<String>,
     issued_at: Instant,
@@ -142,7 +144,7 @@ struct ManagementState {
     rp_position: usize,
     credential_indexes: Vec<usize>,
     credential_position: usize,
-    token: Vec<u8>,
+    issuance: Arc<()>,
     last_used_at: Instant,
 }
 
@@ -153,7 +155,7 @@ struct PendingAssertion {
     credential_indexes: Vec<usize>,
     total_credentials: usize,
     created_at: Instant,
-    token: Option<Vec<u8>>,
+    issuance: Option<Arc<()>>,
     user_presence: bool,
     user_verified: bool,
 }
@@ -888,11 +890,11 @@ impl Authenticator {
                 hmac_secret: prepared,
                 total_credentials: credential_indexes.len(),
                 created_at: Instant::now(),
-                token: self
+                issuance: self
                     .pin_uv_auth_token
                     .as_ref()
                     .filter(|_| user_verified)
-                    .map(|token| token.value.clone()),
+                    .map(|token| Arc::clone(&token.issuance)),
                 user_presence,
                 user_verified,
             })
@@ -975,9 +977,9 @@ impl Authenticator {
         };
 
         if pending.created_at.elapsed() > Duration::from_secs(30)
-            || pending.token.as_ref().is_some_and(|expected| {
+            || pending.issuance.as_ref().is_some_and(|expected| {
                 !self.pin_uv_auth_token.as_ref().is_some_and(|token| {
-                    &token.value == expected
+                    Arc::ptr_eq(&token.issuance, expected)
                         && token.issued_at.elapsed() <= Duration::from_secs(600)
                 })
             })
@@ -1142,7 +1144,7 @@ impl Authenticator {
                         )
                     },
                 );
-                let response = if locked {
+                let response = if retries != 0 && locked {
                     cbor!({ 3 => retries, 4 => true })
                 } else {
                     cbor!({ 3 => retries })
@@ -1292,11 +1294,11 @@ impl Authenticator {
             rp_position: 1,
             credential_indexes: Vec::new(),
             credential_position: 0,
-            token: self
+            issuance: self
                 .pin_uv_auth_token
                 .as_ref()
                 .expect("credential management token was validated")
-                .value
+                .issuance
                 .clone(),
             last_used_at: Instant::now(),
         });
@@ -1346,11 +1348,11 @@ impl Authenticator {
             rp_position: 0,
             credential_indexes: indexes,
             credential_position: 1,
-            token: self
+            issuance: self
                 .pin_uv_auth_token
                 .as_ref()
                 .expect("credential management token was validated")
-                .value
+                .issuance
                 .clone(),
             last_used_at: Instant::now(),
         });
@@ -1391,7 +1393,7 @@ impl Authenticator {
             state.continuation == expected
                 && state.last_used_at.elapsed() <= Duration::from_secs(30)
                 && self.pin_uv_auth_token.as_ref().is_some_and(|token| {
-                    token.value == state.token
+                    Arc::ptr_eq(&token.issuance, &state.issuance)
                         && token.issued_at.elapsed() <= Duration::from_secs(600)
                 })
         });
@@ -1472,8 +1474,7 @@ impl Authenticator {
         }
         let (aes_key, hmac_key) = self.pin_uv_keys(key_agreement, protocol)?;
         verify_pin_uv_auth_param_protocol(protocol, &hmac_key, pin_uv_auth_param, new_pin_enc)?;
-        Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
-        let new_pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
+        let new_pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
         let length = validate_new_pin(&new_pin)?;
 
         if self.nv.is_some() {
@@ -1481,7 +1482,7 @@ impl Authenticator {
         }
         let mut pin_salt = vec![0u8; 32];
         fill_random(&mut pin_salt);
-        let pin_hash = Sha256::digest(new_pin.as_slice());
+        let pin_hash = Zeroizing::new(Sha256::digest(new_pin.as_slice()));
         let pin_verifier = pin_verifier(&pin_salt, &pin_hash[..16]);
         let state = ClientPinState {
             pin_salt,
@@ -1514,8 +1515,7 @@ impl Authenticator {
                 protocol,
                 || decrypt_pin_hash(protocol, &aes_key, pin_hash_enc),
                 || {
-                    Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
-                    let pin = Zeroizing::new(decrypt_pin(protocol, &aes_key, new_pin_enc)?);
+                    let pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
                     let length = validate_new_pin(&pin)?;
                     Ok(Some((nv::pin_hash(&pin), length)))
                 },
@@ -1526,7 +1526,6 @@ impl Authenticator {
         self.authenticate_pin_attempt(protocol, || {
             decrypt_pin_hash(protocol, &aes_key, pin_hash_enc)
         })?;
-        Self::validate_new_pin_ciphertext(protocol, new_pin_enc)?;
         let new_pin = decrypt_pin(protocol, &aes_key, new_pin_enc)?;
         let length = validate_new_pin(&new_pin)?;
 
@@ -1535,7 +1534,7 @@ impl Authenticator {
         let state = ClientPinState {
             pin_salt: pin_salt.clone(),
             pin_verifier: {
-                let pin_hash = Sha256::digest(&new_pin);
+                let pin_hash = Zeroizing::new(Sha256::digest(new_pin.as_slice()));
                 pin_verifier(&pin_salt, &pin_hash[..16])
             },
             pin_code_point_length: Some(length),
@@ -1543,7 +1542,7 @@ impl Authenticator {
         };
         self.persist_client_pin(&state)?;
         self.client_pin = Some(state);
-        self.pin_uv_auth_token = None;
+        self.clear_pending_authority();
         Ok(encode_empty_response())
     }
 
@@ -1565,18 +1564,19 @@ impl Authenticator {
             decrypt_pin_hash(protocol, &aes_key, pin_hash_enc)
         })?;
 
-        let mut token = vec![0u8; 32];
+        let mut token = Zeroizing::new(vec![0u8; 32]);
         fill_random(&mut token);
+        let encrypted_token = encrypt_aes_protocol(protocol, &aes_key, &token)?;
         self.pin_uv_auth_token = Some(PinUvAuthToken {
             protocol,
-            value: token.clone(),
+            value: token,
+            issuance: Arc::new(()),
             permissions,
             rp_id,
             issued_at: Instant::now(),
             first_used_at: None,
             user_present_until: None,
         });
-        let encrypted_token = encrypt_aes_protocol(protocol, &aes_key, &token)?;
         Ok(encode_response(
             cbor!({
                 2 => byte_string(encrypted_token),
@@ -1598,21 +1598,6 @@ impl Authenticator {
             .diffie_hellman(&client_key);
         derive_pin_uv_keys(protocol, secret.raw_secret_bytes().as_slice())
             .map_err(|_| ErrorStatus::OperationDenied)
-    }
-
-    // AES-CBC has no padding here: ciphertext size determines plaintext size.
-    // Check only after MAC verification (and old-PIN verification for changePIN).
-    fn validate_new_pin_ciphertext(protocol: u64, ciphertext: &[u8]) -> Result<(), ErrorStatus> {
-        if ciphertext.is_empty()
-            || !ciphertext.len().is_multiple_of(16)
-            || (protocol == 2 && ciphertext.len() < 32)
-        {
-            return Err(ErrorStatus::PinAuthInvalid);
-        }
-        if ciphertext.len() != if protocol == 1 { 64 } else { 80 } {
-            return Err(ErrorStatus::InvalidParameter);
-        }
-        Ok(())
     }
 
     fn check_pin_attempt(&self) -> Result<(), ErrorStatus> {
@@ -1638,13 +1623,13 @@ impl Authenticator {
         if pin_hash.len() != 16 {
             return Err(ErrorStatus::InvalidParameter);
         }
-        self.authenticate_pin_attempt(2, || Ok(pin_hash.to_vec()))
+        self.authenticate_pin_attempt(2, || Ok(Zeroizing::new(pin_hash.to_vec())))
     }
 
     fn authenticate_pin_attempt(
         &mut self,
         protocol: u64,
-        decrypt: impl FnOnce() -> Result<Vec<u8>, ErrorStatus>,
+        decrypt: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, ErrorStatus>,
     ) -> Result<(), ErrorStatus> {
         self.check_pin_attempt()?;
         if self.nv.is_some() {
@@ -2263,53 +2248,46 @@ fn encrypt_aes_protocol(
     key: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ErrorStatus> {
-    if plaintext.is_empty() || !plaintext.len().is_multiple_of(16) {
+    if !plaintext.len().is_multiple_of(16) {
         return Err(ErrorStatus::InvalidParameter);
     }
     let mut iv = [0u8; 16];
     if protocol == 2 {
         fill_random(&mut iv);
     }
-    let mut encrypted = plaintext.to_vec();
-    let length = encrypted.len();
-    Aes256CbcEncryptor::new(key.into(), (&iv).into())
-        .encrypt_padded::<NoPadding>(&mut encrypted, length)
-        .map_err(|_| ErrorStatus::OperationDenied)?;
-    if protocol == 1 {
-        Ok(encrypted)
+    let prefix = if protocol == 1 {
+        &[][..]
     } else {
-        let mut result = iv.to_vec();
-        result.extend(encrypted);
-        Ok(result)
-    }
+        iv.as_slice()
+    };
+    let mut encrypted = vec![0; prefix.len() + plaintext.len()];
+    encrypted[..prefix.len()].copy_from_slice(prefix);
+    Aes256CbcEncryptor::new(key.into(), (&iv).into())
+        .encrypt_padded_b2b::<NoPadding>(plaintext, &mut encrypted[prefix.len()..])
+        .map_err(|_| ErrorStatus::OperationDenied)?;
+    Ok(encrypted)
 }
 
 fn decrypt_aes_protocol(
     protocol: u64,
     key: &[u8; 32],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, ErrorStatus> {
-    if ciphertext.is_empty()
-        || !ciphertext.len().is_multiple_of(16)
-        || (protocol == 2 && ciphertext.len() < 32)
-    {
-        return Err(ErrorStatus::InvalidParameter);
-    }
+) -> Result<Zeroizing<Vec<u8>>, ErrorStatus> {
     let (iv, data): (&[u8; 16], &[u8]) = if protocol == 1 {
         (&[0u8; 16], ciphertext)
     } else {
-        (
-            ciphertext[..16]
-                .try_into()
-                .map_err(|_| ErrorStatus::InvalidParameter)?,
-            &ciphertext[16..],
-        )
+        ciphertext
+            .split_first_chunk()
+            .ok_or(ErrorStatus::InvalidParameter)?
     };
-    let mut decrypted = data.to_vec();
-    let plaintext = Aes256CbcDecryptor::new(key.into(), iv.into())
+    if !data.len().is_multiple_of(16) {
+        return Err(ErrorStatus::InvalidParameter);
+    }
+    let mut decrypted = Zeroizing::new(data.to_vec());
+    Aes256CbcDecryptor::new(key.into(), iv.into())
         .decrypt_padded::<NoPadding>(&mut decrypted)
         .map_err(|_| ErrorStatus::OperationDenied)?;
-    Ok(plaintext.to_vec())
+    Ok(decrypted)
 }
 
 #[cfg(test)]
@@ -2318,7 +2296,7 @@ fn encrypt_aes(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, ErrorStatus>
 }
 
 #[cfg(test)]
-fn decrypt_aes(key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
+fn decrypt_aes(key: &[u8; 32], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, ErrorStatus> {
     decrypt_aes_protocol(2, key, ciphertext)
 }
 
@@ -2331,8 +2309,16 @@ fn verify_pin_uv_auth_param(
     verify_pin_uv_auth_param_protocol(2, key, auth_param, message)
 }
 
-fn decrypt_pin(protocol: u64, key: &[u8; 32], encrypted: &[u8]) -> Result<Vec<u8>, ErrorStatus> {
-    let mut decrypted = decrypt_aes_protocol(protocol, key, encrypted)?;
+fn decrypt_pin(
+    protocol: u64,
+    key: &[u8; 32],
+    encrypted: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ErrorStatus> {
+    let mut decrypted =
+        decrypt_aes_protocol(protocol, key, encrypted).map_err(|_| ErrorStatus::PinAuthInvalid)?;
+    if decrypted.len() != 64 {
+        return Err(ErrorStatus::InvalidParameter);
+    }
     // CTAP trims only trailing padding. Interior U+0000 is part of the PIN.
     while decrypted.last() == Some(&0) {
         decrypted.pop();
@@ -2344,7 +2330,7 @@ fn decrypt_pin_hash(
     protocol: u64,
     key: &[u8; 32],
     encrypted: &[u8],
-) -> Result<Vec<u8>, ErrorStatus> {
+) -> Result<Zeroizing<Vec<u8>>, ErrorStatus> {
     let decrypted = decrypt_aes_protocol(protocol, key, encrypted)?;
     if decrypted.len() != 16 {
         return Err(ErrorStatus::InvalidParameter);

@@ -37,9 +37,8 @@ pub(super) fn prepare(
     let tag = required_bytes(3)?;
     let keys = Zeroizing::new(auth.pin_uv_keys(Some(agreement), protocol)?);
     verify_pin_uv_auth_param_protocol(protocol, &keys.1, tag, enc)?;
-    let salts = Zeroizing::new(
-        decrypt_aes_protocol(protocol, &keys.0, enc).map_err(|_| ErrorStatus::InvalidParameter)?,
-    );
+    let salts =
+        decrypt_aes_protocol(protocol, &keys.0, enc).map_err(|_| ErrorStatus::InvalidParameter)?;
     if !matches!(salts.len(), 32 | 64) {
         return Err(ErrorStatus::InvalidParameter);
     }

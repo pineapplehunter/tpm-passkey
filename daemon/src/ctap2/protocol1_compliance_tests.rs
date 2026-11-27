@@ -335,14 +335,14 @@ fn exercise_client_pin(auth: &mut Authenticator) {
     let (aes, _) = shared_keys(auth, &token_secret);
     let new_hash = Sha256::digest(replacement);
     let encrypted_hash = encrypt_aes_protocol(1, &aes, &new_hash[..16]).unwrap();
-    let token_response = auth.handle_cbor(&request(
+    let issue = request(
         cbor!({
             1 => 1, 2 => 9, 3 => client_key(&token_secret),
             6 => bytes(encrypted_hash), 9 => 1, 10 => "example.com",
         })
         .unwrap(),
-    ));
-    let token_response = response_map(&token_response);
+    );
+    let token_response = response_map(&auth.handle_cbor(&issue));
     assert_eq!(token_response.len(), 1);
     let token = decrypt_aes_protocol(1, &aes, map_bytes(&token_response, 2)).unwrap();
     assert_eq!(token.len(), 32);
@@ -372,6 +372,19 @@ fn exercise_client_pin(auth: &mut Authenticator) {
             &message,
             Ctap2PermissionFlags::MAKE_CREDENTIAL,
             Some("example.com")
+        ),
+        Err(ErrorStatus::PinAuthInvalid)
+    );
+
+    // Successful reissue with identical scope must retire the prior authority.
+    response_map(&auth.handle_cbor(&issue));
+    assert_eq!(
+        auth.validate_pin_uv_auth(
+            Some(1),
+            Some(&signature),
+            &message,
+            Ctap2PermissionFlags::MAKE_CREDENTIAL,
+            Some("example.com"),
         ),
         Err(ErrorStatus::PinAuthInvalid)
     );

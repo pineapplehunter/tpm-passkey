@@ -247,7 +247,7 @@ impl Authenticator {
     pub(super) fn verify_nv_pin(
         &mut self,
         protocol: u64,
-        decrypt: impl FnOnce() -> std::result::Result<Vec<u8>, ErrorStatus>,
+        decrypt: impl FnOnce() -> std::result::Result<Zeroizing<Vec<u8>>, ErrorStatus>,
         replace: impl FnOnce() -> std::result::Result<Option<(PinHash, u8)>, ErrorStatus>,
     ) -> std::result::Result<(), ErrorStatus> {
         let mut validation = Ok(());
@@ -257,7 +257,7 @@ impl Authenticator {
                 index,
                 &id,
                 || {
-                    let hash = Zeroizing::new(decrypt().ok()?);
+                    let hash = decrypt().ok()?;
                     Some(Zeroizing::new(hash.as_slice().try_into().ok()?))
                 },
                 || match replace() {

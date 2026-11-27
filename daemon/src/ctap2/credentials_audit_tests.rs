@@ -88,7 +88,8 @@ fn rejected_requests_do_not_use_bind_or_destroy_a_token() {
         auth.approval = Box::new(Outcome(approval::ApprovalOutcome::Cancelled));
         auth.pin_uv_auth_token = Some(PinUvAuthToken {
             protocol,
-            value: vec![42; 32],
+            value: Zeroizing::new(vec![42; 32]),
+            issuance: Arc::new(()),
             permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL
                 | Ctap2PermissionFlags::GET_ASSERTION,
             rp_id: None,
@@ -201,7 +202,8 @@ fn exclusion_returns_excluded_on_timeout_without_consuming_token() {
         auth.approval = Box::new(Outcome(outcome));
         auth.pin_uv_auth_token = Some(PinUvAuthToken {
             protocol: 2,
-            value: vec![42; 32],
+            value: Zeroizing::new(vec![42; 32]),
+            issuance: Arc::new(()),
             permissions: Ctap2PermissionFlags::CREDENTIAL_MANAGEMENT,
             rp_id: None,
             issued_at: Instant::now(),
@@ -229,7 +231,8 @@ fn authenticated_exclusion_preserves_cached_presence_and_permissions() {
     let deadline = Instant::now() + Duration::from_secs(20);
     auth.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
-        value: vec![42; 32],
+        value: Zeroizing::new(vec![42; 32]),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL,
         rp_id: Some("example.test".into()),
         issued_at: Instant::now(),
@@ -264,7 +267,8 @@ fn management_does_not_consume_permissions_but_expiry_discards_continuation() {
     auth.credentials.push(second);
     auth.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
-        value: vec![42; 32],
+        value: Zeroizing::new(vec![42; 32]),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::CREDENTIAL_MANAGEMENT,
         rp_id: None,
         issued_at: Instant::now(),

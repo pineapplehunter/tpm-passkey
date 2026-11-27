@@ -857,8 +857,9 @@ fn client_pin_wire_shape_and_permission_validation_follow_ctap22() {
         cbor!({ 2 => 1 }).expect("PIN-retries request"),
     ));
     assert_eq!(
-        retries[0], 0x00,
-        "getPINRetries does not require a protocol"
+        retries,
+        encode_response(cbor!({ 3 => PIN_RETRIES }).unwrap()),
+        "unconfigured getPINRetries does not require a protocol"
     );
 
     let unknown = authenticator.handle_cbor(&ctap_request(
@@ -922,7 +923,8 @@ fn client_pin_wire_shape_and_permission_validation_follow_ctap22() {
     let auth_param = mac.finalize().into_bytes();
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
-        value: token_value,
+        value: Zeroizing::new(token_value),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::CREDENTIAL_MANAGEMENT,
         rp_id: None,
         issued_at: Instant::now() - Duration::from_secs(31),
@@ -965,7 +967,9 @@ fn protocol2_aes_and_hmac_use_separate_derived_keys() {
     let plaintext = [0x11; 32];
     let encrypted = encrypt_aes(&aes_key, &plaintext).expect("encrypt");
     assert_eq!(
-        decrypt_aes(&aes_key, &encrypted).expect("decrypt"),
+        decrypt_aes(&aes_key, &encrypted)
+            .expect("decrypt")
+            .as_slice(),
         plaintext
     );
     assert!(verify_pin_uv_auth_param(&hmac_key, &[0u8; 16], &plaintext).is_err());
@@ -1103,6 +1107,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: token.clone(),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL,
         rp_id: Some(rp_id.to_owned()),
         issued_at: Instant::now(),
@@ -1128,6 +1133,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: token.clone(),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::MAKE_CREDENTIAL,
         rp_id: None,
         issued_at: Instant::now(),
@@ -1164,6 +1170,7 @@ fn make_credential_with_pin_uv_auth_token_regression() {
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
         value: token,
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::GET_ASSERTION,
         rp_id: Some(rp_id.to_owned()),
         issued_at: Instant::now(),
@@ -1234,6 +1241,15 @@ fn interrupted_management_enumeration_requires_a_new_begin() {
                 error_response(ErrorStatus::NotAllowed)
             );
         }
+        assert_eq!(auth.handle_cbor(&begin)[0], 0);
+        // Replace the fixture issuance without dispatching an intervening
+        // command. Even identical fixture key bytes must not revive its cursor.
+        install_credential_management_token(&mut auth, None);
+        assert_eq!(
+            auth.handle_cbor(&next),
+            error_response(ErrorStatus::NotAllowed)
+        );
+        assert!(auth.management.is_none());
         assert_eq!(auth.handle_cbor(&begin)[0], 0);
         auth.pin_uv_auth_token.as_mut().unwrap().issued_at -= Duration::from_secs(601);
         assert_eq!(
@@ -2001,8 +2017,15 @@ fn assertion_continuation_is_invalidated_by_expired_tokens_and_interruption() {
         cbor!({ 1 => "example.com", 2 => bytes([0x11; 32]) }).unwrap(),
     );
     assert_eq!(authenticator.handle_cbor(&request)[0], 0);
-    let token = install_credential_management_token(&mut authenticator, None);
-    authenticator.pending_assertion.as_mut().unwrap().token = Some(token);
+    install_credential_management_token(&mut authenticator, None);
+    authenticator.pending_assertion.as_mut().unwrap().issuance = Some(
+        authenticator
+            .pin_uv_auth_token
+            .as_ref()
+            .unwrap()
+            .issuance
+            .clone(),
+    );
     authenticator.pin_uv_auth_token.as_mut().unwrap().issued_at =
         Instant::now() - Duration::from_secs(601);
     assert_eq!(
@@ -2454,7 +2477,8 @@ fn install_credential_management_token(
     });
     authenticator.pin_uv_auth_token = Some(PinUvAuthToken {
         protocol: 2,
-        value: token.clone(),
+        value: Zeroizing::new(token.clone()),
+        issuance: Arc::new(()),
         permissions: Ctap2PermissionFlags::CREDENTIAL_MANAGEMENT,
         rp_id: rp_id.map(str::to_owned),
         issued_at: Instant::now(),
@@ -2540,11 +2564,16 @@ fn pin_attempt_fixture(protocol: u64) -> (Authenticator, Value, [u8; 32], [u8; 3
     });
     auth.persist_client_pin(auth.client_pin.as_ref().unwrap())
         .unwrap();
-    let server_key = parse_key_agreement(&client_pin_key_agreement(&mut auth, protocol)).unwrap();
+    let (key, aes, hmac) = platform_pin_keys(&mut auth, protocol);
+    (auth, key, aes, hmac)
+}
+
+fn platform_pin_keys(auth: &mut Authenticator, protocol: u64) -> (Value, [u8; 32], [u8; 32]) {
+    let server_key = parse_key_agreement(&client_pin_key_agreement(auth, protocol)).unwrap();
     let client_secret = EphemeralSecret::generate();
     let shared = client_secret.diffie_hellman(&server_key);
     let (aes, hmac) = derive_pin_uv_keys(protocol, shared.raw_secret_bytes().as_slice()).unwrap();
-    (auth, client_key_agreement(&client_secret), aes, hmac)
+    (client_key_agreement(&client_secret), aes, hmac)
 }
 
 fn protocol_pin_mac(protocol: u64, key: &[u8; 32], message: &[u8]) -> Vec<u8> {
@@ -2716,7 +2745,7 @@ fn client_pin_attempt_is_persisted_before_decryption_and_success_restores_retrie
                     .retries,
                 0
             );
-            Ok(correct[..16].to_vec())
+            Ok(Zeroizing::new(correct[..16].to_vec()))
         }),
         Ok(())
     );
@@ -2728,6 +2757,79 @@ fn client_pin_attempt_is_persisted_before_decryption_and_success_restores_retrie
         PIN_RETRIES
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn client_pin_new_pin_framing_statuses() {
+    for protocol in [1, 2] {
+        let mut auth = Authenticator::new(test_store_dir("pin-framing"), None);
+        let (key, aes, hmac) = platform_pin_keys(&mut auth, protocol);
+        let encrypt = |p: &[u8]| encrypt_aes_protocol(protocol, &aes, p).unwrap();
+        let empty = encrypt(&[]);
+        assert_eq!(empty.len(), if protocol == 1 { 0 } else { 16 });
+        assert!(
+            decrypt_aes_protocol(protocol, &aes, &empty)
+                .unwrap()
+                .is_empty()
+        );
+        let hash = encrypt(&Sha256::digest(b"1234")[..16]);
+        for subcommand in [3, 4] {
+            let mut padded = [0; 64];
+            padded[..4].copy_from_slice(if subcommand == 3 { b"1234" } else { b"5678" });
+            let mut cases = vec![
+                (empty.clone(), Some(ErrorStatus::InvalidParameter)),
+                (encrypt(&[0; 16]), Some(ErrorStatus::InvalidParameter)),
+                (vec![0; empty.len() + 1], Some(ErrorStatus::PinAuthInvalid)),
+                (encrypt(&[0; 64]), Some(ErrorStatus::PinPolicyViolation)),
+            ];
+            if protocol == 2 {
+                cases.push((vec![], Some(ErrorStatus::PinAuthInvalid)));
+                cases.push((vec![0; 15], Some(ErrorStatus::PinAuthInvalid)));
+            }
+            cases.push((encrypt(&padded), None));
+            for (ciphertext, status) in cases {
+                let mut message = ciphertext.clone();
+                if subcommand == 4 {
+                    message.extend_from_slice(&hash);
+                    auth.client_pin.as_mut().unwrap().retries = 6;
+                }
+                for bad_mac in [true, false] {
+                    let mut mac = protocol_pin_mac(protocol, &hmac, &message);
+                    if bad_mac {
+                        mac[0] ^= 1;
+                    }
+                    let mut params = cbor_map(
+                        cbor!({1 => protocol, 2 => subcommand,
+                        3 => key.clone(), 4 => bytes(mac), 5 => bytes(&ciphertext)})
+                        .unwrap(),
+                    );
+                    if subcommand == 4 {
+                        params.push((cbor!(6).unwrap(), bytes(&hash)));
+                    }
+                    let reply = auth
+                        .handle_cbor(&ctap_request(Ctap2Command::ClientPin, Value::Map(params)));
+                    let expected = if bad_mac {
+                        Some(ErrorStatus::PinAuthInvalid)
+                    } else {
+                        status
+                    };
+                    assert_eq!(
+                        reply,
+                        expected.map_or_else(encode_empty_response, error_response),
+                        "protocol={protocol} subcommand={subcommand} bytes={} bad_mac={bad_mac}",
+                        ciphertext.len()
+                    );
+                    if subcommand == 4 {
+                        assert_eq!(
+                            auth.client_pin.as_ref().unwrap().retries,
+                            if bad_mac { 6 } else { PIN_RETRIES }
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(auth.store_dir).unwrap();
+    }
 }
 
 #[test]

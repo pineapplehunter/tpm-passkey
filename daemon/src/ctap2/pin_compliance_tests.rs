@@ -109,11 +109,23 @@ fn pin_throttle_requires_a_power_cycle_even_for_the_correct_pin() {
 fn pin_exhaustion_persists_across_power_cycles() {
     let mut authenticator = new_pin_authenticator();
     let store = authenticator.store_dir.clone();
+    // Restart once early: spend the eight retries in groups of 2, 3, 3.
+    // This makes permanent exhaustion coincide with a third mismatch.
+    let get_retries = [u8::from(Ctap2Command::ClientPin), 0xa1, 2, 1];
     for remaining in (0..PIN_RETRIES).rev() {
-        if authenticator.consecutive_pin_mismatches == 3 {
+        if remaining == 5 || authenticator.consecutive_pin_mismatches == 3 {
             authenticator = Authenticator::new(store.clone(), None);
         }
         let response = authenticator.authenticate_pin(&[0; 16]);
+        let expected = if response == Err(ErrorStatus::PinAuthBlocked) {
+            cbor!({ 3 => remaining, 4 => true })
+        } else {
+            cbor!({ 3 => remaining })
+        };
+        assert_eq!(
+            authenticator.handle_cbor(&get_retries),
+            encode_response(expected.unwrap())
+        );
         assert_eq!(
             authenticator.client_pin.as_ref().unwrap().retries,
             remaining
@@ -130,6 +142,10 @@ fn pin_exhaustion_persists_across_power_cycles() {
         );
     }
     let mut restarted = Authenticator::new(store.clone(), None);
+    assert_eq!(
+        restarted.handle_cbor(&get_retries),
+        encode_response(cbor!({ 3 => 0 }).unwrap())
+    );
     let correct = Sha256::digest(b"1234");
     assert_eq!(
         restarted.authenticate_pin(&correct[..16]),
